@@ -3216,6 +3216,7 @@ dependencies = [
  "xray-proxy",
  "xray-smoltcp",
  "xray-transport",
+ "xray-tun",
 ]
 
 [[package]]

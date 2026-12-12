@@ -158,11 +158,25 @@ It sizes the smoltcp device, the fd reads and the TCP receive buffers
 is dropped alone with an ICMP packet-too-big back to the host instead of ending
 the flow ([TUN MTU](ffi.md#tun-mtu)).
 
+The TUN and each inner WireGuard or MASQUE stack have separate UDP reassembly
+tables. Each holds up to 64 sets, 128 fragments per set and 512 KiB of fragment
+data in total. The first fragment seen starts a 60-second deadline. Exact
+duplicates add no storage. Overlaps and conflicting lengths discard the set
+and reserve its key until expiry. An IPv6 atomic fragment is independent.
+Only a complete UDP message with valid lengths and checksum reaches a flow.
+The TUN admission policy continues to reject fragmented input when enabled.
+
+Replies larger than the TUN MTU share a 512 KiB staging budget. The runtime
+emits one fragment at a time and resumes at the same fragment when a full
+host queue drains. Inner stacks queue up to eight sends for fragmentation
+and reserve up to 512 KiB per stack for reassembled replies waiting on
+application queues. Ordinary UDP keeps its MTU-sized socket buffers.
+
 Packets read from a TUN descriptor are carved out of shared 64 KiB read
 buffers, so anything that keeps a packet past its turn keeps the whole buffer
 alive. What the runtime holds on to is therefore copied out first: a datagram
-queued for a UDP flow's bridge, the first packet a UDP flow keeps for an ICMP
-reply, a DNS query the TUN answers itself, and a datagram held while a TUN
+queued for a UDP flow's bridge, an ICMP rejection quoting the first UDP/443
+packet, a DNS query the TUN answers itself, and a datagram held while a TUN
 admission callback decides. Each UDP flow's queue holds at most 256 datagrams
 and is also bounded in payload bytes, per flow and across all flows, by the
 runtime profile:
@@ -176,12 +190,11 @@ runtime profile:
 | `Throughput` | 1 MiB | 128 MiB |
 
 384 KiB holds the 256 datagrams of a 1500-byte MTU, so at that MTU the byte
-limit takes nothing from the burst a queue absorbs; the limit across flows
-is what bounds memory. Below its own limit, every flow may also queue 8 KiB,
-and an empty queue one datagram, whatever the others hold: a few flows that
-fill the shared limit, such as a bulk QUIC upload to a slow outbound, leave
-the others a queue of their own. The queues of all flows so hold at most the
-shared limit plus 8 KiB per flow (8 MiB on `Mobile` at a 1500-byte MTU). A
+limit takes nothing from the burst a queue absorbs. Every flow may queue
+8 KiB even when other flows fill the shared limit. An empty queue can also
+accept one datagram of up to 8972 bytes (MTU 9000 minus IPv4 and UDP headers).
+Anything larger needs room under the shared limit even on an empty queue.
+The queues together hold at most the shared limit plus 8972 bytes per flow. A
 datagram over a limit is dropped, as one that finds its queue full, and
 counted in `udp_channel_dropped_packets`; the flow stays up.
 

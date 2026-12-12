@@ -73,7 +73,7 @@ async fn roundtrip(psk: Option<[u8; 32]>) {
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let udp_port = udp.local_addr().unwrap().port();
         let echo_udp = tokio::spawn(async move {
-            let mut data = [0; 2048];
+            let mut data = [0; 4096];
             loop {
                 let (n, addr) = udp.recv_from(&mut data).await.unwrap();
                 udp.send_to(&data[..n], addr).await.unwrap();
@@ -108,18 +108,24 @@ async fn roundtrip(psk: Option<[u8; 32]>) {
                 .open_udp(SocketAddr::new(ip.parse().unwrap(), udp_port))
                 .await
                 .unwrap();
-            let max_payload = if session.peer_addr().is_ipv4() {
-                1392
+            let (unfragmented, max_payload) = if session.peer_addr().is_ipv4() {
+                (1392, 65_507)
             } else {
-                1372
+                (1372, 65_527)
             };
-            let payload = vec![0x5a; max_payload];
-            session.send(&payload).await.unwrap();
-            assert_eq!(&session.recv().await.unwrap()[..], payload);
+            assert_eq!(session.max_payload(), max_payload);
+            // Exercise one, two and three inner IP packets in each direction.
+            for size in [unfragmented, unfragmented + 1, 3000] {
+                let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
+                session.send(&payload).await.unwrap();
+                assert_eq!(&session.recv().await.unwrap()[..], payload);
+            }
             assert!(matches!(
                 session.send(&vec![0x5a; max_payload + 1]).await,
                 Err(xray_wireguard::Error::PacketTooLarge)
             ));
+            session.send(b"after rejection").await.unwrap();
+            assert_eq!(&session.recv().await.unwrap()[..], b"after rejection");
         }
         // Keep completed one-shot sessions alive as a TUN does until its UDP
         // idle timeout. The old 16-slot budget rejected the seventeenth port.

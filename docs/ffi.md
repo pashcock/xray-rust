@@ -428,18 +428,26 @@ What grows with the MTU:
   768 KiB more on the `Mobile` profile (256 flows) and 1.1 MiB on `MobilePlus`;
 - the DNS response cap (`MTU − 28` or `− 48`), still bounded by the client's
   EDNS size;
-- UDP datagrams the host may send. The outbound and any proxy hops may impose
-  smaller limits.
+- the largest UDP datagram that fits in one IP packet.
+
+Each packet submitted to the TUN must fit its MTU. A host may split a larger
+UDP datagram into IPv4 fragments without options or IPv6 packets with a
+Fragment header directly between the base header and UDP. The core reassembles
+these before DNS handling, sniffing and routing. With TUN admission enabled,
+the core still rejects fragments before calling the host. In the reverse
+direction it splits large UDP replies into packets that fit the TUN MTU.
+Locally answered DNS still honors the EDNS and MTU limits above.
 
 Rust allows up to 8192 bytes of UDP payload for length-prefixed VLESS UDP,
 Mux/XUDP and Trojan, and 8094 bytes for native VMess. The 8192-byte limits for
 native Shadowsocks and SOCKS include their framing. For an IPv4 destination,
 that leaves 8153 bytes for `aes-128-gcm`, 8142 for
-`2022-blake3-aes-128-gcm` and 8182 for SOCKS. WireGuard and MASQUE subtract
-28 bytes for IPv4 or 48 for IPv6 from their tunnel MTU. WireGuard defaults to
-1420 bytes and MASQUE uses 1280. Direct freedom and native Hysteria2 add no
-smaller local payload limit within the TUN MTU. Hysteria2 fragments UDP over
-QUIC datagrams.
+`2022-blake3-aes-128-gcm` and 8182 for SOCKS. WireGuard defaults to MTU 1420
+and MASQUE uses 1280. Their inner stacks fragment outgoing UDP above
+`MTU − 28` bytes for IPv4 or `MTU − 48` for IPv6 and reassemble replies.
+They accept up to 65,507 and 65,527 bytes of UDP payload respectively.
+Delivery depends on the peer, network and any other proxy hops. Native
+Hysteria2 fragments UDP over QUIC datagrams.
 
 Peer limits can differ by direction. In Go Xray v26.11.9, the native
 VLESS/VMess XUDP writer sends payloads up to 7526 bytes and the server's Mux
@@ -453,8 +461,8 @@ the flow up and increments `udp_oversize_datagrams` (Kotlin
 `XrayTunStats.udpOversizeDatagrams`, Swift `udpOversizeDatagrams`). The host
 gets ICMP "fragmentation needed" (IPv4) or "packet too big" (IPv6, path MTU
 >= 1280) carrying the path MTU. Senders with PMTU discovery can shrink their
-datagrams. Others may fragment their next IPv4 datagrams locally, and the TUN
-stack drops those fragments. Before ABI 1.16, an oversize datagram could end
+datagrams. IP fragmentation leaves the outbound's limit on a complete UDP
+message unchanged. Before ABI 1.16, an oversize datagram could end
 the flow or reach the target split in two over length-prefixed VLESS UDP.
 
 When the inner UDP socket's send queue fills in WireGuard or MASQUE, the

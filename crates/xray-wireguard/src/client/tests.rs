@@ -234,7 +234,6 @@ async fn idle_carrier_receive_follows_rebind_and_releases_old_sockets() {
 fn queue_test_client(commands: mpsc::Sender<Command>, udp_limit: usize) -> Client {
     let mut flows = Flows::new(
         vec!["10.44.0.2".parse().unwrap()],
-        1420,
         Routes::AllowedIps(vec!["0.0.0.0/0".parse().unwrap()]),
         commands,
         Stop::new(),
@@ -308,7 +307,6 @@ fn limited_client(limits: FlowLimits) -> (Client, mpsc::Receiver<Command>) {
     let (commands, requests) = mpsc::channel(COMMAND_QUEUE);
     let flows = Flows::new(
         vec!["10.44.0.2".parse().unwrap()],
-        1420,
         Routes::AllowedIps(vec!["0.0.0.0/0".parse().unwrap()]),
         commands,
         Stop::new(),
@@ -333,7 +331,7 @@ async fn pending_rebind_keeps_stack_and_shutdown_responsive() {
         let (_incoming, input) = mpsc::channel(IP_PACKET_QUEUE);
         let stack = stack::Stack::new(
             &flows.addresses,
-            flows.mtu,
+            1420,
             limits.tcp_buffer(),
             out,
             input,

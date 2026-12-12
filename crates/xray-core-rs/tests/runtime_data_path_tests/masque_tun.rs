@@ -3,6 +3,7 @@
 //! each flow from its documentation address to the loopback echo servers.
 use super::*;
 use sha2::Digest as _;
+use xray_tun::udp_ip::{fragment, Reassembler, Reassembly};
 
 const MASQUE_USER: &str = "masque@test";
 const MASQUE_PASS: &str = "synthetic-masque-pass";
@@ -190,32 +191,47 @@ async fn tun_tcp_and_udp(alpn: &str) {
         );
 
         let client_ip = Ipv4Addr::new(10, 10, 0, 2);
-        let udp_payload = vec![0x5a; 1200];
-        let reply = loop {
-            core.tun()
-                .push_inbound(Bytes::from(ipv4_udp_packet(
-                    client_ip,
-                    49154,
-                    ECHO,
-                    udp_port,
-                    &udp_payload,
-                )))
-                .await
-                .unwrap();
-            let reply = timeout(
-                Duration::from_secs(1),
-                poll_tun_outbound_until_with_timeout(
-                    core.tun(),
-                    Duration::from_secs(1),
-                    |packet| ipv4_udp_payload(packet).is_some_and(|p| p == udp_payload),
-                ),
-            )
-            .await;
-            if let Ok(reply) = reply {
-                break reply;
-            }
-        };
-        assert_ipv4_udp_packet(&reply, ECHO, udp_port, client_ip, 49154, &udp_payload);
+        // Cross the inner MTU (1280), then both it and the host MTU (1500).
+        // The next small datagram must still use the same flow.
+        let mut id = 0;
+        let mut replies = Reassembler::default();
+        for len in [1200, 1253, 3000, 32] {
+            let udp_payload: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
+            let request = Bytes::from(ipv4_udp_packet(
+                client_ip,
+                49154,
+                ECHO,
+                udp_port,
+                &udp_payload,
+            ));
+            let reply = loop {
+                id += 1;
+                let tun = core.tun();
+                for part in fragment(request.clone(), tun.mtu(), id).unwrap() {
+                    tun.push_inbound(part).await.unwrap();
+                }
+                let reply = timeout(Duration::from_secs(1), async {
+                    loop {
+                        let packet = tun.poll_outbound().await.unwrap();
+                        assert!(packet.len() <= tun.mtu());
+                        let packet = match replies.process(&packet, TokioInstant::now()) {
+                            Reassembly::Pass => packet,
+                            Reassembly::Complete(packet) => packet,
+                            Reassembly::Pending => continue,
+                            Reassembly::Dropped => panic!("invalid UDP fragment"),
+                        };
+                        if ipv4_udp_payload(&packet) == Some(udp_payload.as_slice()) {
+                            break packet;
+                        }
+                    }
+                })
+                .await;
+                if let Ok(reply) = reply {
+                    break reply;
+                }
+            };
+            assert_ipv4_udp_packet(&reply, ECHO, udp_port, client_ip, 49154, &udp_payload);
+        }
         core.stop().await.unwrap();
     })
     .await

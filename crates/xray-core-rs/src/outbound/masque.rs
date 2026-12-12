@@ -895,7 +895,7 @@ fn stack_error(error: xray_wireguard::Error) -> MasqueError {
             Error::NoRoute => "the destination has no address family the tunnel was assigned",
             Error::Timeout => "a connection through the tunnel timed out",
             Error::Connect => "a TCP connection through the tunnel failed",
-            Error::PacketTooLarge => "the UDP payload exceeds the tunnel's MTU",
+            Error::PacketTooLarge => "the UDP payload exceeds the IP datagram size limit",
             Error::Closed => "the tunnel is closed",
             _ => "the tunnel's stack failed",
         }

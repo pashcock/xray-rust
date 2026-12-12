@@ -89,15 +89,7 @@ impl Netstack {
         });
         Ok((
             Self(Arc::new(Owner {
-                flows: Flows::new(
-                    addresses,
-                    mtu,
-                    Routes::Everywhere,
-                    commands,
-                    stop,
-                    wake,
-                    limits,
-                ),
+                flows: Flows::new(addresses, Routes::Everywhere, commands, stop, wake, limits),
                 finished: done,
             })),
             NetstackPackets { outgoing, incoming },
@@ -196,7 +188,7 @@ mod tests {
             let (stack, mut packets) = Netstack::start(vec![local4, local6], 1280).unwrap();
             let remote: SocketAddr = "192.0.2.10:5353".parse().unwrap();
             let session = stack.open_udp(remote).await.unwrap();
-            assert_eq!(session.max_payload(), 1280 - 28);
+            assert_eq!(session.max_payload(), 65_507);
             session.send(b"ping").await.unwrap();
             let sent = packets.outgoing.recv().await.unwrap();
             let ip = Ipv4Packet::new_checked(&sent[..]).unwrap();
@@ -221,6 +213,96 @@ mod tests {
             let _ = (Ipv6Address::UNSPECIFIED, Ipv6Repr::buffer_len);
             stack.shutdown().await;
             assert!(matches!(stack.open_udp(remote).await, Err(Error::Closed)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragmented_udp_checks_both_endpoints_before_delivery() {
+        use xray_tun::udp_ip::{build_udp, fragment};
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (stack, mut packets) =
+                Netstack::start(vec!["10.66.0.2".parse().unwrap()], 1280).unwrap();
+            let remote: SocketAddr = "192.0.2.10:5353".parse().unwrap();
+            let session = stack.open_udp(remote).await.unwrap();
+            session.send(b"probe").await.unwrap();
+            let probe = packets.outgoing.recv().await.unwrap();
+            let ip = Ipv4Packet::new_checked(&probe[..]).unwrap();
+            let port = UdpPacket::new_checked(ip.payload()).unwrap().src_port();
+            let local = SocketAddr::new(ip.src_addr().into(), port);
+            for (id, (src, dst)) in [
+                ("192.0.2.11:5353".parse().unwrap(), local),
+                ("192.0.2.10:5354".parse().unwrap(), local),
+                (remote, SocketAddr::new("10.66.0.3".parse().unwrap(), port)),
+                (remote, SocketAddr::new(local.ip(), port - 1)),
+                (remote, local),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let packet = build_udp(src, dst, &vec![id as u8; 3000]).unwrap();
+                for part in fragment(packet, 1280, id as u32).unwrap() {
+                    packets.incoming.send(part).await.unwrap();
+                }
+            }
+            assert_eq!(session.recv().await.unwrap(), vec![4; 3000]);
+            stack.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fragmented_udp_stays_bounded_and_ordered_across_a_full_carrier() {
+        use crate::{client::PACKET_QUEUE, UdpSendOutcome};
+        use xray_tun::udp_ip::{Reassembler, Reassembly};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stack, mut packets) =
+                Netstack::start(vec!["10.66.0.2".parse().unwrap()], 1280).unwrap();
+            let session = stack
+                .open_udp("192.0.2.10:5353".parse().unwrap())
+                .await
+                .unwrap();
+            for _ in 0..IP_PACKET_QUEUE {
+                session.send(b"before").await.unwrap();
+            }
+            while packets.outgoing.len() < IP_PACKET_QUEUE {
+                tokio::task::yield_now().await;
+            }
+            let large = vec![0x51; 3000];
+            for index in 0..PACKET_QUEUE {
+                let payload: &[u8] = if index % 2 == 0 { &large } else { b"small" };
+                assert_eq!(
+                    session.send_with_outcome(payload).await.unwrap(),
+                    UdpSendOutcome::Accepted
+                );
+            }
+            assert_eq!(
+                session.send_with_outcome(&large).await.unwrap(),
+                UdpSendOutcome::DroppedFull
+            );
+            for _ in 0..IP_PACKET_QUEUE {
+                let packet = packets.outgoing.recv().await.unwrap();
+                assert_eq!(&packet[28..], b"before");
+            }
+            let mut receiver = Reassembler::default();
+            for index in 0..PACKET_QUEUE {
+                let packet = loop {
+                    let part = packets.outgoing.recv().await.unwrap();
+                    match receiver.process(&part, tokio::time::Instant::now()) {
+                        Reassembly::Pending => continue,
+                        Reassembly::Complete(packet) => break packet,
+                        Reassembly::Pass => break part,
+                        Reassembly::Dropped => panic!("invalid fragment"),
+                    }
+                };
+                let expected: &[u8] = if index % 2 == 0 { &large } else { b"small" };
+                assert_eq!(&packet[28..], expected);
+            }
+            session.send(b"after").await.unwrap();
+            assert_eq!(&packets.outgoing.recv().await.unwrap()[28..], b"after");
+            stack.shutdown().await;
         })
         .await
         .unwrap();

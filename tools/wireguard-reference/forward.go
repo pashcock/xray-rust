@@ -173,7 +173,9 @@ func attachForwarder(t *packetTun, redirect, dnsRedirect uint16) (func(), error)
 			defer host.Close()
 			finished := make(chan struct{}, 1)
 			copyPackets := func(dst, src net.Conn) {
-				packet := make([]byte, mtu)
+				// Read one reassembled UDP datagram. The MTU only
+				// limits individual IP packets on the tunnel.
+				packet := make([]byte, 65535)
 				for {
 					_ = src.SetReadDeadline(time.Now().Add(10 * time.Second))
 					n, err := src.Read(packet)

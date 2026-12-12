@@ -1,6 +1,7 @@
 use crate::bridge::Bridge;
 use crate::client::{
-    Command, Error, Flow, Stop, UdpSendOutcome, IP_PACKET_QUEUE, OPEN_TIMEOUT, PACKET_QUEUE,
+    Command, Error, Flow, ReceivedDatagram, Stop, UdpSendOutcome, IP_PACKET_QUEUE, OPEN_TIMEOUT,
+    PACKET_QUEUE,
 };
 use crate::ring::RingMemory;
 use bytes::{Bytes, BytesMut};
@@ -28,6 +29,9 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit},
 };
+use xray_tun::udp_ip::{Reassembler, Reassembly};
+
+mod fragments;
 
 // Bound receive bursts independently of the send window for delayed paths.
 // The receive and send credit every TCP flow of a stack shares (see `drive`).
@@ -121,8 +125,8 @@ pub(crate) trait IpPacket: Send + Sized + 'static {
     const TCP_RETRANSMISSION_FLOOR: Option<smoltcp::time::Duration>;
     /// Wraps a packet smoltcp wrote; `None` drops it.
     fn from_ip_bytes(bytes: BytesMut) -> Option<Self>;
-    /// Hands the packet's bytes to smoltcp.
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R;
+    /// Borrow the original buffer for IP inspection and smoltcp ingress.
+    fn as_ip_bytes(&self) -> &[u8];
 }
 impl IpPacket for Packet<Ip> {
     // WireGuard keeps the default until the shorter timer is measured on a
@@ -131,8 +135,11 @@ impl IpPacket for Packet<Ip> {
     fn from_ip_bytes(bytes: BytesMut) -> Option<Self> {
         Packet::from_bytes(bytes).try_into_ip().ok()
     }
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self.into_bytes())
+    fn as_ip_bytes(&self) -> &[u8] {
+        fn wire<T: gotatun::packet::PoD + ?Sized>(ip: &T) -> &[u8] {
+            ip.as_bytes()
+        }
+        wire(&**self)
     }
 }
 impl IpPacket for Bytes {
@@ -141,8 +148,8 @@ impl IpPacket for Bytes {
     fn from_ip_bytes(bytes: BytesMut) -> Option<Self> {
         Some(bytes.freeze())
     }
-    fn with_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R {
-        f(&self)
+    fn as_ip_bytes(&self) -> &[u8] {
+        self
     }
 }
 
@@ -247,7 +254,7 @@ struct UdpFlow {
     _permit: OwnedSemaphorePermit,
     port: u16,
     remote: IpEndpoint,
-    incoming: mpsc::Sender<Bytes>,
+    incoming: mpsc::Sender<ReceivedDatagram>,
 }
 enum Entry {
     Tcp(TcpFlow),
@@ -271,6 +278,8 @@ impl Entry {
 pub(crate) struct Stack<P: IpPacket = Packet<Ip>> {
     interface: Interface,
     device: Packets<P>,
+    reassembly: Reassembler,
+    fragments: fragments::Datagrams,
     sockets: SocketSet<'static>,
     flows: HashMap<u64, Entry>,
     commands: mpsc::Receiver<Command>,
@@ -336,6 +345,8 @@ impl<P: IpPacket> Stack<P> {
         Self {
             interface,
             device,
+            reassembly: Reassembler::default(),
+            fragments: fragments::Datagrams::new(),
             sockets: SocketSet::new(vec![]),
             flows: HashMap::new(),
             commands,
@@ -390,6 +401,10 @@ impl<P: IpPacket> Stack<P> {
                     .poll_delay(self.now(), &self.sockets)
                     .map(|d| Duration::from_millis(d.total_millis().max(1)))
             };
+            if let Some(deadline) = self.reassembly.deadline() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                delay = Some(delay.map_or(left, |d| d.min(left)));
+            }
             for flow in self.flows.values() {
                 if let Entry::Tcp(TcpFlow {
                     reply: Some(_),
@@ -434,12 +449,26 @@ impl<P: IpPacket> Stack<P> {
                 Poll::Pending => break,
             }
         }
+        // The socket layer never receives a partial UDP message. Its
+        // small packet rings stay sized for the interface MTU.
+        let now = tokio::time::Instant::now();
+        if self.reassembly.deadline().is_some_and(|at| at <= now) {
+            self.reassembly.expire(now);
+        }
         for _ in 0..IP_PACKET_QUEUE {
             if self.device.rx.is_none() {
                 match self.incoming.poll_recv(cx) {
                     Poll::Ready(Some(packet)) => {
-                        self.device.rx = Some(packet);
                         progress = true;
+                        match self.reassembly.process(packet.as_ip_bytes(), now) {
+                            Reassembly::Pass => self.device.rx = Some(packet),
+                            Reassembly::Pending | Reassembly::Dropped => continue,
+                            Reassembly::Complete(datagram) => {
+                                self.fragments
+                                    .receive(datagram, &self.flows, &mut self.sockets);
+                                continue;
+                            }
+                        }
                     }
                     Poll::Ready(None) => return Poll::Ready(false),
                     Poll::Pending => {}
@@ -650,16 +679,7 @@ impl<P: IpPacket> Stack<P> {
                         continue;
                     }
                     let socket = self.sockets.get_mut::<udp::Socket>(flow.handle);
-                    while let Ok((payload, meta)) = socket.recv() {
-                        if meta.endpoint == flow.remote {
-                            // Reserve before copying. A stalled application drops UDP,
-                            // leaving bounded storage and other flows able to progress.
-                            if let Ok(slot) = flow.incoming.try_reserve() {
-                                slot.send(Bytes::copy_from_slice(payload));
-                            }
-                        }
-                        progress = true;
-                    }
+                    progress |= flow.drain(socket);
                 }
             }
         }
@@ -669,12 +689,26 @@ impl<P: IpPacket> Stack<P> {
             // Memory a flow holds came with bytes that crossed its pipes.
             self.buffer_review = Some(activity_now + self.buffer_review_period);
         }
+        // Alternate first use of newly available slots. Neither a stream
+        // of fragments nor a busy TCP socket may starve the other when
+        // the carrier frees a single packet at a time.
+        let fragments_first = self.fragments.first_turn(&self.device.tx);
+        if fragments_first {
+            progress |= self
+                .fragments
+                .flush(&self.flows, &self.sockets, &self.device.tx);
+        }
         // Give TCP aborts a chance to emit RST before removing socket storage.
         let now = self.now();
         progress |= self
             .interface
             .poll(now, &mut self.device, &mut self.sockets)
             != PollResult::None;
+        if !fragments_first {
+            progress |= self
+                .fragments
+                .flush(&self.flows, &self.sockets, &self.device.tx);
+        }
         progress |= !removed.is_empty();
         for id in removed {
             if let Some(entry) = self.flows.remove(&id) {
@@ -811,11 +845,7 @@ impl<P: IpPacket> Stack<P> {
                 let result = match self.flows.get(&id) {
                     Some(Entry::Udp(flow)) if !flow.flow.closed.load(Ordering::Acquire) => {
                         let socket = self.sockets.get_mut::<udp::Socket>(flow.handle);
-                        match socket.send_slice(&payload, flow.remote) {
-                            Ok(()) => Ok(UdpSendOutcome::Accepted),
-                            Err(udp::SendError::BufferFull) => Ok(UdpSendOutcome::DroppedFull),
-                            Err(_) => Err(Error::NoRoute),
-                        }
+                        self.fragments.send(flow, socket, &payload, self.mtu)
                     }
                     _ => Err(Error::Closed),
                 };
@@ -867,7 +897,7 @@ impl<P: IpPacket> Device for Packets<P> {
 }
 impl<P: IpPacket> RxToken for Receive<P> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        self.0.with_bytes(f)
+        f(self.0.as_ip_bytes())
     }
 }
 impl<P: IpPacket> TxToken for Transmit<P> {

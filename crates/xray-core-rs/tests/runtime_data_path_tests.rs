@@ -13741,9 +13741,9 @@ async fn wireguard_runtime_tun_tcp_udp_and_host_close() {
             49154,
             &udp_payload,
         );
-        // 1393 bytes exceed what the default 1420-byte tunnel carries over
-        // IPv4: the host gets "fragmentation needed" with MTU 1420, only that
-        // datagram is dropped, and the flow keeps carrying smaller ones.
+        // One byte beyond the inner IPv4 MTU still fits in one host TUN
+        // packet. The tunnel fragments it and returns a single UDP reply.
+        let fragmented = [0x5a; 1393];
         let udp_flow = core
             .connection_snapshot()
             .connections
@@ -13757,20 +13757,24 @@ async fn wireguard_runtime_tun_tcp_udp_and_host_close() {
                 49154,
                 wireguard_support::INNER_IP,
                 udp_address.port(),
-                &[0x5a; 1393],
+                &fragmented,
             )))
             .await
             .unwrap();
-        let icmp = poll_tun_outbound_until_with_timeout(
+        let reply = poll_tun_outbound_until_with_timeout(
             core.tun(),
             wireguard_support::DEADLINE,
-            |packet| packet.get(9) == Some(&1),
+            |packet| ipv4_udp_payload(packet).is_some_and(|p| p == fragmented),
         )
         .await;
-        assert_eq!((icmp[20], icmp[21]), (3, 4));
-        assert_eq!(icmp[26..28], 1420u16.to_be_bytes());
-        assert_eq!(icmp[40..44], client_ip.octets());
-        assert_eq!(icmp[44..48], wireguard_support::INNER_IP.octets());
+        assert_ipv4_udp_packet(
+            &reply,
+            wireguard_support::INNER_IP,
+            udp_address.port(),
+            client_ip,
+            49154,
+            &fragmented,
+        );
         core.tun()
             .push_inbound(Bytes::from(ipv4_udp_packet(
                 client_ip,
@@ -13786,7 +13790,7 @@ async fn wireguard_runtime_tun_tcp_udp_and_host_close() {
         })
         .await;
         let stats = core.tun().stats().await;
-        assert_eq!(stats.udp_oversize_datagrams, 1);
+        assert_eq!(stats.udp_oversize_datagrams, 0);
         assert_eq!(stats.udp_remote_write_errors, 0);
         assert!(core
             .connection_snapshot()
@@ -13810,7 +13814,7 @@ async fn wireguard_runtime_tun_tcp_udp_and_host_close() {
         assert_eq!(proxy.host_closed_connections, 2);
         assert_eq!(
             proxy.uplink_bytes,
-            (payload.len() + 2 * udp_payload.len()) as u64
+            (payload.len() + 2 * udp_payload.len() + fragmented.len()) as u64
         );
         assert_eq!(proxy.downlink_bytes, proxy.uplink_bytes);
         core.stop().await.unwrap();

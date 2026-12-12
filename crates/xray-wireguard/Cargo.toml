@@ -23,6 +23,7 @@ tokio.workspace = true
 x25519-dalek.workspace = true
 xray-proxy = { path = "../xray-proxy" }
 xray-transport = { path = "../xray-transport" }
+xray-tun = { path = "../xray-tun" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

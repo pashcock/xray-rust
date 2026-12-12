@@ -104,8 +104,9 @@ async fn pending_tcp_cancellation_udp_pressure_and_shutdown_release_all_slots() 
             sessions.push(session);
         }
         assert!(matches!(client.open_udp(target()).await, Err(Error::Busy)));
+        assert_eq!(sessions[0].max_payload(), 65_507);
         assert!(matches!(
-            sessions[0].send(&[0; 1393]).await,
+            sessions[0].send(&vec![0; 65_508]).await,
             Err(Error::PacketTooLarge)
         ));
         timeout(Duration::from_secs(2), client.shutdown())

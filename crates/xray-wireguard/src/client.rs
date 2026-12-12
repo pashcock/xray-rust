@@ -58,7 +58,7 @@ pub enum Error {
     Timeout,
     #[error("WireGuard TCP connection failed")]
     Connect,
-    #[error("WireGuard UDP payload exceeds the configured MTU")]
+    #[error("WireGuard UDP payload exceeds the IP datagram limit")]
     PacketTooLarge,
     #[error("WireGuard socket protection failed")]
     SocketProtection,
@@ -115,7 +115,6 @@ pub(crate) enum Routes {
 /// [`crate::Netstack`]: route checks, flow slots and opens through the actor.
 pub(crate) struct Flows {
     pub(crate) addresses: Vec<IpAddr>,
-    pub(crate) mtu: u16,
     pub(crate) routes: Routes,
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) stop: Stop,
@@ -326,15 +325,7 @@ impl Client {
                 .collect(),
         );
         Ok(Self(Arc::new(Owner {
-            flows: Flows::new(
-                config.addresses,
-                config.mtu,
-                routes,
-                commands,
-                stop,
-                wake,
-                limits,
-            ),
+            flows: Flows::new(config.addresses, routes, commands, stop, wake, limits),
             finished: done,
             rebind,
         })))
@@ -411,7 +402,6 @@ pub struct TcpSlot(OwnedSemaphorePermit);
 impl Flows {
     pub(crate) fn new(
         addresses: Vec<IpAddr>,
-        mtu: u16,
         routes: Routes,
         commands: mpsc::Sender<Command>,
         stop: Stop,
@@ -420,7 +410,6 @@ impl Flows {
     ) -> Self {
         Self {
             addresses,
-            mtu,
             routes,
             commands,
             stop,
@@ -591,7 +580,6 @@ impl Flows {
             commands: self.commands.clone(),
             incoming: Mutex::new(packets),
             stop: self.stop.clone(),
-            max_payload: usize::from(self.mtu) - if remote.is_ipv4() { 28 } else { 48 },
         })
     }
 }
@@ -617,6 +605,12 @@ impl Drop for FlowGuard {
         self.0.wake.notify_one();
     }
 }
+/// Large replies count against the stack's byte budget until the application
+/// takes them off the socket queue. Ordinary UDP retains its packet bound.
+pub(crate) struct ReceivedDatagram {
+    pub(crate) payload: Bytes,
+    pub(crate) _budget: Option<OwnedSemaphorePermit>,
+}
 pub(crate) enum Command {
     Tcp {
         local: IpAddr,
@@ -629,7 +623,7 @@ pub(crate) enum Command {
     Udp {
         local: IpAddr,
         remote: SocketAddr,
-        incoming: mpsc::Sender<Bytes>,
+        incoming: mpsc::Sender<ReceivedDatagram>,
         reply: oneshot::Sender<Result<(), Error>>,
         flow: Arc<Flow>,
         permit: OwnedSemaphorePermit,
@@ -713,18 +707,17 @@ pub struct UdpSession {
     flow: Arc<Flow>,
     _guard: FlowGuard,
     commands: mpsc::Sender<Command>,
-    incoming: Mutex<mpsc::Receiver<Bytes>>,
+    incoming: Mutex<mpsc::Receiver<ReceivedDatagram>>,
     stop: Stop,
-    max_payload: usize,
 }
 impl UdpSession {
     pub fn peer_addr(&self) -> SocketAddr {
         self.remote
     }
-    /// The largest payload [`Self::send`] accepts: the tunnel MTU less the
-    /// inner IP and UDP headers. Larger datagrams fail with `PacketTooLarge`.
+    /// Maximum UDP data in one IPv4 packet or IPv6 payload, excluding
+    /// jumbograms. The stack fragments locally generated packets above MTU.
     pub fn max_payload(&self) -> usize {
-        self.max_payload
+        usize::from(u16::MAX) - if self.remote.is_ipv4() { 28 } else { 8 }
     }
     /// Best-effort send. Use [`Self::send_with_outcome`] to account for local queue drops.
     pub async fn send(&self, payload: &[u8]) -> Result<(), Error> {
@@ -734,7 +727,7 @@ impl UdpSession {
     /// Like [`Self::send`], but reports a full UDP socket queue separately.
     /// The session remains open and does not wait for the queue to drain.
     pub async fn send_with_outcome(&self, payload: &[u8]) -> Result<UdpSendOutcome, Error> {
-        if payload.len() > self.max_payload {
+        if payload.len() > self.max_payload() {
             return Err(Error::PacketTooLarge);
         }
         if self.stop.is_closed() {
@@ -753,7 +746,7 @@ impl UdpSession {
     pub async fn recv(&self) -> Result<Bytes, Error> {
         tokio::select! { biased;
             _ = self.stop.cancelled() => Err(Error::Closed),
-            packet = async { self.incoming.lock().await.recv().await } => packet.ok_or(Error::Closed),
+            packet = async { self.incoming.lock().await.recv().await } => packet.map(|datagram| datagram.payload).ok_or(Error::Closed),
         }
     }
 }

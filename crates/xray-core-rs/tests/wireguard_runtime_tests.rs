@@ -74,7 +74,7 @@ async fn sharing_accounting_and_stop(psk: Option<[u8; 32]>) {
         let reply = parse_socks5_udp_datagram(&packet[..n]).unwrap();
         assert_eq!(reply.target, target);
         assert_eq!(reply.payload.as_ref(), payload);
-        phase = "oversize SOCKS UDP keeps the flow";
+        phase = "fragmented inner UDP keeps the SOCKS flow";
         let udp_flow = |core: &xray_core_rs::Core| {
             core.connection_snapshot()
                 .connections
@@ -83,13 +83,18 @@ async fn sharing_accounting_and_stop(psk: Option<[u8; 32]>) {
                 .map(|c| c.id)
         };
         let flow_before = udp_flow(&core).unwrap();
-        // The default 1420-byte tunnel carries at most 1392 bytes over IPv4.
+        // The 1420-byte tunnel needs two IPv4 fragments each way.
+        let fragmented = [0xa5; 1393];
         udp.send_to(
-            &encode_socks5_udp_datagram(&target, &[0xa5; 1393]).unwrap(),
+            &encode_socks5_udp_datagram(&target, &fragmented).unwrap(),
             relay,
         )
         .await
         .unwrap();
+        let n = udp.recv(&mut packet).await.unwrap();
+        let reply = parse_socks5_udp_datagram(&packet[..n]).unwrap();
+        assert_eq!(reply.target, target);
+        assert_eq!(reply.payload.as_ref(), fragmented);
         udp.send_to(
             &encode_socks5_udp_datagram(&target, &payload).unwrap(),
             relay,
