@@ -521,6 +521,16 @@ impl TunEndpoint {
         self.push_packet(packet, Direction::Outbound).await
     }
 
+    /// Attempt to enqueue a packet that the stack retains on backpressure.
+    /// A retry on a full queue does not count as a dropped packet.
+    pub async fn try_push_outbound_for_retry(&self, packet: Bytes) -> Result<(), TunError> {
+        match self.try_enqueue(packet, Direction::Outbound) {
+            Ok(()) => self.accepted(Direction::Outbound).await,
+            Err(Refused::Full(_)) => Err(TunError::QueueFull),
+            Err(Refused::Other(error)) => Err(error),
+        }
+    }
+
     pub async fn poll_outbound(&self) -> Result<Bytes, TunError> {
         self.poll_packet(Direction::Outbound).await
     }

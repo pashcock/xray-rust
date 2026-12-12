@@ -34,10 +34,6 @@ impl QueryActivity {
 }
 
 impl Choice {
-    pub(super) fn detached(&self) -> bool {
-        self.targets.is_some()
-    }
-
     fn deadline(&self, until: TokioInstant) -> Option<TokioInstant> {
         self.activity.as_ref().map_or(Some(until), |activity| {
             activity.deadline().map(|deadline| deadline.max(until))

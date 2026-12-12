@@ -33,6 +33,7 @@ use xray_transport::{
     DnsQueryStrategy as TransportDnsQueryStrategy, DnsQueryTransport, DnsResolver, TlsConnector,
     TransportDialer, TransportError,
 };
+use xray_tun::udp_ip::{self, Reassembler, Reassembly};
 use xray_tun::{
     TunEndpoint, TunError, TunTcpBufferState, TunTcpFlowSummaryEvent, TunTcpOpenErrorEvent,
     TunTcpRemoteWriteSlowEvent, TunTcpSlowFlowEvent, TunTcpSlowFlowKind, TunUdpResponseGapEvent,
@@ -100,9 +101,16 @@ const UDP_BRIDGE_CHANNEL_DEPTH: usize = 256;
 const UDP_FLOW_QUEUE_BYTES: usize = 384 * 1024;
 /// What every UDP flow may queue whatever the other flows hold: a few
 /// datagrams, so flows that fill the runtime-wide limit do not starve the
-/// rest. An empty queue also takes one datagram larger than this.
+/// rest.
 const UDP_FLOW_QUEUE_FLOOR_BYTES: usize = 8 * 1024;
+/// An empty queue can still take one full-sized TUN datagram. Reassembled
+/// messages above that bound always need room in the shared budget.
+const UDP_FIRST_DATAGRAM_BYTES: usize = crate::TunMtu::MAX as usize - IPV4_UDP_HEADERS_LEN;
 const BRIDGE_READ_BUFFER_SIZE: usize = 16 * 1024;
+// A single UDP receive must hold the whole datagram before IP fragmentation.
+const UDP_RECEIVE_SIZE: usize = u16::MAX as usize;
+const MAX_PENDING_UDP_REPLIES: usize = 512;
+const MAX_LARGE_UDP_REPLY_BYTES: usize = 512 * 1024;
 // A small pipeline hides stack/task scheduling latency without allowing an
 // unread application to fill a multi-megabyte queue for every TCP flow.
 const TCP_DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
@@ -635,6 +643,7 @@ struct FlowBudgetState {
     tcp_upload: Arc<TcpUploadBufferState>,
     udp_sequence: u64,
     dns_routes: dns_routes::DnsRoutes,
+    udp_fragments: Reassembler,
     udp_budget_drops: u64,
     /// UDP flows evicted for new ones, destinations joined to a full-cone
     /// leg among them.
@@ -853,6 +862,7 @@ impl FlowBudgetState {
             tcp_upload: Arc::new(TcpUploadBufferState::default()),
             udp_sequence: 0,
             dns_routes: dns_routes::DnsRoutes::default(),
+            udp_fragments: Reassembler::default(),
             udp_budget_drops: 0,
             udp_evicted_flows: 0,
             udp_channel_dropped_packets: 0,
@@ -1093,16 +1103,15 @@ impl FlowBudgetState {
 
     /// Whether `len` more payload bytes fit in a flow's queue that holds
     /// `queued`. The flow's own limit always applies. Below it, the queue
-    /// may fill to [`UDP_FLOW_QUEUE_FLOOR_BYTES`], and an empty one take a
-    /// datagram, whatever the other flows hold; past that, the queues of all
-    /// flows share the runtime-wide limit. A few flows that fill it, such as
-    /// a bulk QUIC upload to a slow outbound, so leave the others a queue.
+    /// may fill to [`UDP_FLOW_QUEUE_FLOOR_BYTES`] whatever the other flows
+    /// hold, or accept one datagram up to [UDP_FIRST_DATAGRAM_BYTES] when
+    /// empty. A bulk upload to a slow outbound leaves other flows a queue.
     fn udp_queue_has_room(&self, queued: &QueuedBytes, len: usize) -> bool {
         let policy = self.policy.udp;
         let flow = queued.flow();
         let after = flow.saturating_add(len);
         after <= policy.max_queued_bytes_per_flow
-            && (flow == 0
+            && ((flow == 0 && len <= UDP_FIRST_DATAGRAM_BYTES)
                 || after <= UDP_FLOW_QUEUE_FLOOR_BYTES
                 || queued.total().saturating_add(len) <= policy.max_queued_bytes_total)
     }
@@ -1480,6 +1489,7 @@ pub(crate) async fn serve_tun_endpoint(
         if housekeeping_due {
             let pool = &runtime_context.dns_tcp_connection_pool;
             pool.prune_expired(TokioInstant::now());
+            flow_budget_state.udp_fragments.expire(housekeeping_now);
             let send_buffer_release =
                 release_idle_tcp_send_buffers(&mut sockets, &mut tcp_flows, housekeeping_now);
             let udp_idle_sweep =
@@ -1494,6 +1504,7 @@ pub(crate) async fn serve_tun_endpoint(
                 close_wait_deadline(&tcp_close_waits),
                 pool.next_expiry(),
                 flow_budget_state.dns_routes.prune(housekeeping_now),
+                flow_budget_state.udp_fragments.deadline(),
                 send_buffer_release,
                 udp_idle_sweep,
             ]
@@ -1557,7 +1568,7 @@ enum TunOutboundFlush {
 
 async fn flush_tun_outbound(tun: &TunEndpoint, device: &mut PacketDevice) -> TunOutboundFlush {
     while let Some(packet) = device.front_outbound().cloned() {
-        match tun.push_outbound(packet).await {
+        match tun.try_push_outbound_for_retry(packet).await {
             Ok(()) => {
                 device.pop_outbound();
             }
@@ -1642,6 +1653,20 @@ async fn process_tun_packet(
             tcp_stack_dirty: false,
         };
     }
+    // The host policy above explicitly denies fragments. No partial datagram
+    // may reach local DNS, sniffing, routing or smoltcp's ICMP responder.
+    let packet = match flow_budget_state
+        .udp_fragments
+        .process(&packet, TokioInstant::now())
+    {
+        Reassembly::Pass => packet,
+        Reassembly::Complete(packet) => packet,
+        Reassembly::Pending | Reassembly::Dropped => {
+            return TunPacketOutcome::Continue {
+                tcp_stack_dirty: false,
+            };
+        }
+    };
     if let Some(reply) = icmp_echo_reply(&packet) {
         return match tun.push_outbound(reply).await {
             Err(TunError::QueueClosed) => TunPacketOutcome::QueueClosed,
@@ -3170,8 +3195,10 @@ fn try_apply_stack_event(
             source,
             payload,
         } => {
-            if let Some(packet) = build_udp_packet(source, client, &payload) {
-                device.push_outbound(packet);
+            if !build_udp_packet(source, client, &payload)
+                .is_some_and(|packet| device.push_udp_reply(packet))
+            {
+                flow_budget_state.record_udp_channel_drop();
             }
         }
         StackEvent::UdpClosed { key, generation } => {
@@ -5516,6 +5543,18 @@ fn handle_udp_packet(
 ) {
     let key = UdpFlowKey::new(packet.client, packet.target);
 
+    // If even the first message cannot fit, do not evict another flow or
+    // start a task that will wait for a packet we have already discarded.
+    if packet.payload.len() > UDP_FIRST_DATAGRAM_BYTES
+        && flow_budget_state
+            .udp_queued_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(packet.payload.len())
+            > flow_budget_state.policy.udp.max_queued_bytes_total
+    {
+        flow_budget_state.record_udp_channel_drop();
+        return;
+    }
     match flow_budget_state.admit_udp_flow(flows, key) {
         UdpFlowAdmission::Existing => {}
         UdpFlowAdmission::Admit { sequence, permit } => {
@@ -5523,14 +5562,12 @@ fn handle_udp_packet(
                 .tun_runtime_options
                 .collect_tcp_timings
                 .then(StdInstant::now);
-            // Only UDP/443 can need this for an ICMP rejection. Pending
-            // asynchronous routes have already detached their packet.
-            let original_packet = if key.target.port != 443 {
-                Bytes::new()
-            } else if matches!(&route, dns_routes::Route::Selected(choice) if choice.detached()) {
-                original_packet
+            // A rejection quotes at most 1232 bytes. Keep only the reply
+            // while routing instead of a second copy of a large message.
+            let rejection = if key.target.port == 443 {
+                icmp_port_unreachable_reply(&original_packet)
             } else {
-                Bytes::copy_from_slice(&original_packet)
+                None
             };
             let opened = open_udp_flow(
                 flows,
@@ -5546,7 +5583,7 @@ fn handle_udp_packet(
                         key,
                         sequence,
                         route,
-                        original_packet,
+                        rejection,
                         context.clone(),
                         from_stack,
                         shutdown,
@@ -5710,7 +5747,7 @@ async fn bridge_udp_flow(
     key: UdpFlowKey,
     generation: u64,
     route: dns_routes::Route,
-    first_packet: Bytes,
+    rejection: Option<Bytes>,
     mut context: TunRuntimeContext,
     mut from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
@@ -5821,7 +5858,7 @@ async fn bridge_udp_flow(
                 );
             }
             drop(first_payload);
-            drop(first_packet);
+            drop(rejection);
             blackhole::absorb_blackholed_udp_flow(
                 key, generation, blackhole, &context, from_stack, shutdown, connection,
             )
@@ -5862,7 +5899,7 @@ async fn bridge_udp_flow(
     if dial_target.port == 443 {
         if let UdpOutbound::Vless(outbound) = &outbound {
             if outbound.blocks_udp443() && !outbound.udp_uses_mux(&dial_target) {
-                if let Some(reply) = icmp_port_unreachable_reply(&first_packet) {
+                if let Some(reply) = rejection {
                     let _ = context.tun.push_outbound(reply).await;
                 }
                 if context.runtime_logger.is_enabled() {
@@ -5886,7 +5923,7 @@ async fn bridge_udp_flow(
     }
     // Only the rejection above answers the first packet; the flow may last
     // for minutes.
-    drop(first_packet);
+    drop(rejection);
 
     match outbound {
         UdpOutbound::Freedom(freedom) => {
@@ -6311,7 +6348,6 @@ async fn bridge_udp_freedom_flow_loop<T>(
     // Whether a destination joined this leg.
     let mut several = false;
     let mut send_failures = 0u8;
-    let mut masked_buffer = Vec::new();
     let first_payload_len = first_payload.len();
     let first_sent = tokio::select! {
         biased;
@@ -6405,7 +6441,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 traffic.record_uplink(payload_len as u64);
                 timing.record_written(payload_len);
             }
-            received = socket.recv_datagram::<BRIDGE_READ_BUFFER_SIZE>(&mut masked_buffer) => {
+            received = socket.recv_datagram::<UDP_RECEIVE_SIZE>() => {
                 let Ok((payload, source)) = received else {
                     context.tun.record_udp_remote_read_error();
                     break;
@@ -7132,23 +7168,11 @@ fn parse_ipv6_udp_packet(packet: &Bytes) -> Option<UdpTunPacket> {
 }
 
 fn build_udp_packet(source: IpEndpoint, destination: IpEndpoint, payload: &[u8]) -> Option<Bytes> {
-    match (source.addr, destination.addr) {
-        (IpAddress::Ipv4(source_addr), IpAddress::Ipv4(destination_addr)) => build_ipv4_udp_packet(
-            source_addr,
-            source.port,
-            destination_addr,
-            destination.port,
-            payload,
-        ),
-        (IpAddress::Ipv6(source_addr), IpAddress::Ipv6(destination_addr)) => build_ipv6_udp_packet(
-            source_addr,
-            source.port,
-            destination_addr,
-            destination.port,
-            payload,
-        ),
-        _ => None,
-    }
+    udp_ip::build_udp(
+        EndpointKey::from_endpoint(source).socket_addr(),
+        EndpointKey::from_endpoint(destination).socket_addr(),
+        payload,
+    )
 }
 
 /// The next reply on a VLESS UDP stream, with the address an XUDP frame
@@ -7173,6 +7197,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn build_ipv4_udp_packet(
     source: Ipv4Addr,
     source_port: u16,
@@ -7180,32 +7205,14 @@ fn build_ipv4_udp_packet(
     destination_port: u16,
     payload: &[u8],
 ) -> Option<Bytes> {
-    let udp_len = 8usize.checked_add(payload.len())?;
-    let total_len = 20usize.checked_add(udp_len)?;
-    let total_len = u16::try_from(total_len).ok()?;
-    let udp_len_u16 = u16::try_from(udp_len).ok()?;
-
-    let mut packet = vec![0; usize::from(total_len)];
-    packet[0] = 0x45;
-    packet[2..4].copy_from_slice(&total_len.to_be_bytes());
-    packet[8] = 64;
-    packet[9] = UDP_PROTOCOL;
-    packet[12..16].copy_from_slice(&source.octets());
-    packet[16..20].copy_from_slice(&destination.octets());
-    let ip_checksum = internet_checksum(&packet[..20]);
-    packet[10..12].copy_from_slice(&ip_checksum.to_be_bytes());
-
-    let udp = &mut packet[20..];
-    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    let checksum = nonzero_udp_checksum(ipv4_udp_checksum(source, destination, udp));
-    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
-
-    Some(Bytes::from(packet))
+    udp_ip::build_udp(
+        (source, source_port).into(),
+        (destination, destination_port).into(),
+        payload,
+    )
 }
 
+#[cfg(test)]
 fn build_ipv6_udp_packet(
     source: Ipv6Addr,
     source_port: u16,
@@ -7213,30 +7220,11 @@ fn build_ipv6_udp_packet(
     destination_port: u16,
     payload: &[u8],
 ) -> Option<Bytes> {
-    let udp_len = 8usize.checked_add(payload.len())?;
-    let udp_len_u16 = u16::try_from(udp_len).ok()?;
-    let mut packet = vec![0; 40 + udp_len];
-    packet[0] = 0x60;
-    packet[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-    packet[6] = UDP_PROTOCOL;
-    packet[7] = 64;
-    packet[8..24].copy_from_slice(&source.octets());
-    packet[24..40].copy_from_slice(&destination.octets());
-
-    let udp = &mut packet[40..];
-    udp[0..2].copy_from_slice(&source_port.to_be_bytes());
-    udp[2..4].copy_from_slice(&destination_port.to_be_bytes());
-    udp[4..6].copy_from_slice(&udp_len_u16.to_be_bytes());
-    udp[8..].copy_from_slice(payload);
-    let checksum = nonzero_udp_checksum(ipv6_transport_checksum(
-        source.octets(),
-        destination.octets(),
-        UDP_PROTOCOL,
-        udp,
-    ));
-    udp[6..8].copy_from_slice(&checksum.to_be_bytes());
-
-    Some(Bytes::from(packet))
+    udp_ip::build_udp(
+        (source, source_port).into(),
+        (destination, destination_port).into(),
+        payload,
+    )
 }
 
 fn tcp_syn_destination(packet: &[u8]) -> Option<IpEndpoint> {
@@ -7597,14 +7585,6 @@ fn ipv4_udp_checksum(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> u16
     ])
 }
 
-fn nonzero_udp_checksum(checksum: u16) -> u16 {
-    if checksum == 0 {
-        u16::MAX
-    } else {
-        checksum
-    }
-}
-
 /// What a client port's flows share a full-cone leg by: the outbound node
 /// they route to and, for freedom, whose socket has one family, the family.
 fn udp_cone_node(node: OutboundNodeId, family: u8) -> u64 {
@@ -7669,6 +7649,11 @@ pub(crate) struct PacketDevice {
     mtu: usize,
     inbound: VecDeque<Bytes>,
     outbound: VecDeque<Bytes>,
+    // Only the front datagram can have partially emitted fragments. Hold
+    // its original bytes until the last fragment enters the host queue.
+    fragments: Option<std::iter::Peekable<udp_ip::Fragments>>,
+    fragment_id: u32,
+    large_reply_bytes: usize,
     /// Stack polls of the current loop turn, handed to `TunStats` at its end.
     stack_polls: u64,
 }
@@ -7679,6 +7664,9 @@ impl PacketDevice {
             mtu,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
+            fragments: None,
+            fragment_id: rand::random(),
+            large_reply_bytes: 0,
             stack_polls: 0,
         }
     }
@@ -7687,12 +7675,36 @@ impl PacketDevice {
         self.inbound.push_back(packet);
     }
 
-    pub(crate) fn push_outbound(&mut self, packet: Bytes) {
+    fn push_udp_reply(&mut self, packet: Bytes) -> bool {
+        // Bound the extra storage while the host queue is full. Refuse an
+        // entire new datagram before emitting any part of it.
+        if self.outbound.len() >= MAX_PENDING_UDP_REPLIES {
+            return false;
+        }
+        if packet.len() > self.mtu {
+            if self.large_reply_bytes + packet.len() > MAX_LARGE_UDP_REPLY_BYTES {
+                return false;
+            }
+            self.large_reply_bytes += packet.len();
+        }
         self.outbound.push_back(packet);
+        true
     }
 
-    fn front_outbound(&self) -> Option<&Bytes> {
-        self.outbound.front()
+    fn front_outbound(&mut self) -> Option<&Bytes> {
+        let packet = self.outbound.front()?;
+        if packet.len() <= self.mtu {
+            return Some(packet);
+        }
+        if self.fragments.is_none() {
+            self.fragment_id = self.fragment_id.wrapping_add(1);
+            self.fragments = udp_ip::fragment(packet.clone(), self.mtu, self.fragment_id)
+                .map(Iterator::peekable);
+        }
+        match &mut self.fragments {
+            Some(parts) => parts.peek(),
+            None => Some(packet), // The queue rejects an unsupported size.
+        }
     }
 
     fn has_pending_outbound(&self) -> bool {
@@ -7700,7 +7712,19 @@ impl PacketDevice {
     }
 
     pub(crate) fn pop_outbound(&mut self) -> Option<Bytes> {
-        self.outbound.pop_front()
+        if let Some(parts) = &mut self.fragments {
+            let packet = parts.next();
+            if parts.len() == 0 {
+                self.fragments = None;
+                self.large_reply_bytes -= self.outbound.pop_front().unwrap().len();
+            }
+            return packet;
+        }
+        let packet = self.outbound.pop_front()?;
+        if packet.len() > self.mtu {
+            self.large_reply_bytes = self.large_reply_bytes.saturating_sub(packet.len());
+        }
+        Some(packet)
     }
 }
 
@@ -8983,8 +9007,8 @@ mod tests {
         let second = Bytes::from_static(b"second");
         tun.push_outbound(filler.clone()).await.unwrap();
         let mut device = PacketDevice::new(1500);
-        device.push_outbound(first.clone());
-        device.push_outbound(second.clone());
+        assert!(device.push_udp_reply(first.clone()));
+        assert!(device.push_udp_reply(second.clone()));
 
         assert_eq!(
             flush_tun_outbound(&tun, &mut device).await,
@@ -9006,6 +9030,69 @@ mod tests {
         );
         assert!(!device.has_pending_outbound());
         assert_eq!(tun.poll_outbound().await.unwrap(), second);
+    }
+
+    #[tokio::test]
+    async fn udp_fragments_resume_one_slot_at_a_time_before_the_next_reply() {
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1280,
+            queue_depth: 1,
+        });
+        let mut device = PacketDevice::new(tun.mtu());
+        let reply = |n| {
+            udp_ip::build_udp(
+                "[fd00::2]:1000".parse().unwrap(),
+                "[fd00::1]:2000".parse().unwrap(),
+                &vec![7; n],
+            )
+            .unwrap()
+        };
+        let large = reply(3000);
+        let small = reply(12);
+        assert!(device.push_udp_reply(large.clone()));
+        assert!(device.push_udp_reply(small.clone()));
+        let mut rx = Reassembler::default();
+        for index in 0..3 {
+            assert_eq!(
+                flush_tun_outbound(&tun, &mut device).await,
+                TunOutboundFlush::Backpressured
+            );
+            let part = tun.try_poll_outbound().await.unwrap().unwrap();
+            let result = rx.process(&part, TokioInstant::now());
+            if index < 2 {
+                assert_eq!(result, Reassembly::Pending);
+                assert_eq!(device.large_reply_bytes, large.len());
+            } else {
+                assert_eq!(result, Reassembly::Complete(large.clone()));
+                assert_eq!(device.large_reply_bytes, 0);
+            }
+        }
+        assert_eq!(
+            flush_tun_outbound(&tun, &mut device).await,
+            TunOutboundFlush::Complete
+        );
+        assert_eq!(tun.try_poll_outbound().await.unwrap(), Some(small));
+        assert_eq!(tun.stats().await.outbound_dropped_packets, 0);
+
+        let maximum = reply(65_527);
+        for _ in 0..MAX_LARGE_UDP_REPLY_BYTES / maximum.len() {
+            assert!(device.push_udp_reply(maximum.clone()));
+        }
+        assert!(!device.push_udp_reply(maximum));
+        assert!(device.large_reply_bytes <= MAX_LARGE_UDP_REPLY_BYTES);
+    }
+
+    #[test]
+    fn large_first_udp_message_respects_the_shared_upload_limit() {
+        let budget = test_flow_budget(256);
+        let queued = budget.udp_queued_bytes_for_new_flow();
+        budget
+            .udp_queued_bytes
+            .store(budget.policy.udp.max_queued_bytes_total, Ordering::Relaxed);
+        assert!(budget.udp_queue_has_room(&queued, UDP_FIRST_DATAGRAM_BYTES));
+        assert!(!budget.udp_queue_has_room(&queued, UDP_FIRST_DATAGRAM_BYTES + 1));
+        assert!(!budget.udp_queue_has_room(&queued, 65_507));
+        assert!(budget.udp_queue_has_room(&queued, 1200));
     }
 
     #[tokio::test]

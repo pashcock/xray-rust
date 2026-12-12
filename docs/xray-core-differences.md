@@ -2189,7 +2189,8 @@ WireGuard outbound sets for its tunnel to another system and the
 [TUN handler](https://github.com/XTLS/Xray-core/blob/676eaf66f8f05d4d558ee7a74b4736623d3feeb9/proxy/tun/handler.go#L168-L172)
 does not. The TUN stack here likewise takes a TCP segment's checksum as
 correct, and checks each IPv4 header checksum (`valid_tun_ip_packet`) and each
-UDP checksum (`parse_udp_packet`); it does not reassemble fragments. A TCP
+UDP checksum (`parse_udp_packet`). It also validates UDP after
+[bounded IP reassembly](ffi.md#tun-mtu). A TCP
 segment corrupted before it reaches the TUN, which a host forwarding other
 devices' packets can write, so becomes stream data in both; the host contract
 is in [Packet APIs](ffi.md#packet-apis). The WireGuard stack here verifies

@@ -42,12 +42,9 @@ impl FreedomUdpSocket {
 
     /// [`Self::recv_from`] into an allocation of the datagram's own size, cut
     /// at `MAX` bytes. A plain socket reads into the stack, so a flow that
-    /// waits for its next datagram keeps no buffer; masks read into
-    /// `masked_buffer`, allocated on their first datagram.
-    pub(crate) async fn recv_datagram<const MAX: usize>(
-        &self,
-        masked_buffer: &mut Vec<u8>,
-    ) -> io::Result<(Bytes, SocketAddr)> {
+    /// waits for its next datagram keeps no buffer. Masked sockets need
+    /// initialized memory and share one scratch buffer per worker thread.
+    pub(crate) async fn recv_datagram<const MAX: usize>(&self) -> io::Result<(Bytes, SocketAddr)> {
         match self {
             Self::Plain(socket) => {
                 std::future::poll_fn(|cx| {
@@ -59,9 +56,21 @@ impl FreedomUdpSocket {
                 .await
             }
             Self::Masked(socket) => {
-                masked_buffer.resize(MAX, 0);
-                let (len, source) = socket.recv(masked_buffer).await?;
-                Ok((Bytes::copy_from_slice(&masked_buffer[..len]), source))
+                thread_local! {
+                    static BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+                }
+                std::future::poll_fn(|cx| {
+                    // Return the buffer even on Pending, before the next
+                    // await. A reentrant poll can obtain its own storage.
+                    let mut buf = BUFFER.take();
+                    buf.resize(MAX, 0);
+                    let result = socket
+                        .poll_recv(cx, &mut buf)
+                        .map_ok(|(len, source)| (Bytes::copy_from_slice(&buf[..len]), source));
+                    BUFFER.set(buf);
+                    result
+                })
+                .await
             }
         }
     }

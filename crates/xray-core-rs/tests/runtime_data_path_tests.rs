@@ -117,6 +117,9 @@ mod tun_download_backpressure;
 #[path = "runtime_data_path_tests/tun_upload_backpressure.rs"]
 mod tun_upload_backpressure;
 
+#[path = "runtime_data_path_tests/udp_ip_fragments.rs"]
+mod udp_ip_fragments;
+
 #[path = "runtime_data_path_tests/udp_open_deadline.rs"]
 mod udp_open_deadline;
 
@@ -2834,10 +2837,14 @@ async fn tun_icmpv6_parameter_problem_points_to_the_quoted_next_header() {
 
     let source = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
     let destination = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
-    // An unsupported Fragment header, an experimental protocol directly
+    // A Fragment carrying an unsupported protocol, an experimental protocol directly
     // after IPv6, and that same protocol after Hop-by-Hop with PadN.
     for (next_header, payload, expected_offset) in [
-        (44, [17, 0, 0, 1, 0, 0, 0, 1, 0xc0, 0, 0, 7, 0, 16, 0, 1], 6),
+        (
+            44,
+            [253, 0, 0, 1, 0, 0, 0, 1, 0xc0, 0, 0, 7, 0, 16, 0, 1],
+            6,
+        ),
         (253, [0xab; 16], 6),
         (0, [253, 0, 1, 4, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8], 40),
     ] {
