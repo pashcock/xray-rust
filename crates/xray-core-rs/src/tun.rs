@@ -656,6 +656,10 @@ struct FlowBudgetState {
     /// Set by the latest remote write pass when a closed remote's FIN waits
     /// for the client's handshake ACK.
     tcp_fin_waits_for_handshake: bool,
+    /// Only bridges still uploading after a server FIN. If both FINs
+    /// arrived with an unread tail, keep the original receive ring here
+    /// beyond smoltcp's TIME-WAIT expiry, until upload has room again.
+    tcp_half_closed: HashMap<SocketHandle, Option<Box<tcp::Socket<'static>>>>,
 }
 
 impl FakeIpMapper {
@@ -857,6 +861,7 @@ impl FlowBudgetState {
             udp_idle_sweep: (TokioInstant::now(), 0),
             udp_queued_bytes: Arc::new(AtomicUsize::new(0)),
             tcp_fin_waits_for_handshake: false,
+            tcp_half_closed: HashMap::new(),
         }
     }
 
@@ -2441,6 +2446,10 @@ enum StackEvent {
         data: Bytes,
         delivery: DownloadDelivery,
     },
+    RemoteHalfClosed {
+        handle: SocketHandle,
+        generation: u64,
+    },
     RemoteClosed {
         handle: SocketHandle,
         generation: u64,
@@ -3129,12 +3138,22 @@ fn try_apply_stack_event(
             flow.pending_remote_delivery = Some(delivery);
             acknowledge_remote_data(flow);
         }
+        StackEvent::RemoteHalfClosed { handle, generation } => {
+            if let Some(flow) = tcp_flows
+                .get_mut(&handle)
+                .filter(|flow| flow.generation == generation)
+            {
+                flow.remote_closed = true;
+                flow_budget_state.tcp_half_closed.insert(handle, None);
+            }
+        }
         StackEvent::RemoteClosed { handle, generation } => {
             if let Some(flow) = tcp_flows
                 .get_mut(&handle)
                 .filter(|flow| flow.generation == generation)
             {
                 flow.remote_closed = true;
+                flow_budget_state.tcp_half_closed.remove(&handle);
             }
         }
         StackEvent::RemoteAborted { handle, generation } => {
@@ -3143,6 +3162,7 @@ fn try_apply_stack_event(
                 .filter(|flow| flow.generation == generation)
             {
                 flow.remote_aborted = true;
+                flow_budget_state.tcp_half_closed.remove(&handle);
             }
         }
         StackEvent::UdpDatagram {
@@ -3324,6 +3344,16 @@ fn write_remote_data_to_sockets(
         acknowledge_remote_data(flow);
         if flow.remote_closed && flow.pending_remote.is_empty() && !flow.has_deferred_remote_data {
             if socket.may_send() {
+                if flow_budget_state.tcp_half_closed.contains_key(handle) {
+                    // With crossed FINs, a LAST-ACK socket can close with
+                    // bytes still in its ring. Drain them in CLOSE-WAIT.
+                    if socket.state() == tcp::State::CloseWait && socket.can_recv() {
+                        continue;
+                    }
+                    // ACK a tail arriving with FIN before TIME-WAIT cleanup
+                    // can take the receive ring out of the polling set.
+                    socket.set_ack_delay(None);
+                }
                 socket.close();
             } else if socket.state() == tcp::State::SynReceived {
                 // smoltcp cannot send FIN while its SYN is unacknowledged.
@@ -3366,9 +3396,20 @@ fn read_socket_data_to_remote(
             continue;
         };
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
-        if socket.can_recv() {
+        // A parked socket no longer takes part in TCP polling. Drain it
+        // through the same channel and byte reservations as a live socket.
+        let mut parked = if socket.state() == tcp::State::Closed {
+            flow_budget_state
+                .tcp_half_closed
+                .get_mut(handle)
+                .and_then(Option::take)
+        } else {
+            None
+        };
+        if socket.can_recv() && socket.state() != tcp::State::TimeWait {
             grow_tcp_recv_buffer(socket, rx_buffer_size);
         }
+        let socket = parked.as_deref_mut().unwrap_or(socket);
         while socket.can_recv() {
             if flow.upload_queue_full() {
                 flow_budget_state
@@ -3457,6 +3498,10 @@ fn read_socket_data_to_remote(
             )
         {
             flow.to_remote = None;
+        } else if let Some(socket) = parked {
+            flow_budget_state
+                .tcp_half_closed
+                .insert(*handle, Some(socket));
         }
     }
 }
@@ -3467,12 +3512,42 @@ fn cleanup_closed_tcp_flows(
     flow_budget_state: &mut FlowBudgetState,
 ) {
     let closed = flows
-        .keys()
-        .copied()
-        .filter(|handle| !sockets.get::<tcp::Socket>(*handle).is_open())
+        .iter()
+        .filter_map(|(&handle, flow)| {
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            if socket.is_open() {
+                return None;
+            }
+            if let Some(parked) = flow_budget_state.tcp_half_closed.get_mut(&handle) {
+                // Both FINs can be on the wire while the writer still
+                // flushes data. Its terminal event releases the flow.
+                if socket.state() == tcp::State::TimeWait {
+                    // Egress sent the final ACK. Release both buffers now
+                    // unless backpressure left bytes in the receive ring.
+                    let mut finished = std::mem::replace(
+                        socket,
+                        tcp::Socket::new(
+                            tcp::SocketBuffer::new(Vec::new()),
+                            tcp::SocketBuffer::new(Vec::new()),
+                        ),
+                    );
+                    if finished.can_recv() {
+                        finished.shrink_send_buffer(Vec::new());
+                        *parked = Some(Box::new(finished));
+                    }
+                }
+                if (parked.is_some() || flow.to_remote.is_none())
+                    && !flow.task.as_ref().is_some_and(AbortHandle::is_finished)
+                {
+                    return None;
+                }
+            }
+            Some(handle)
+        })
         .collect::<Vec<_>>();
 
     for handle in closed {
+        flow_budget_state.tcp_half_closed.remove(&handle);
         if let Some(flow) = flows.remove(&handle) {
             flow_budget_state.record_pending_remote_remove_flow(flow.pending_remote_bytes);
         }
@@ -3519,6 +3594,11 @@ fn close_wait_deadline(waits: &HashMap<SocketHandle, TcpCloseWait>) -> Option<To
 /// buffers and its place under the flow limit for as long as the app keeps
 /// its side as it is.
 ///
+/// A bridge that still accepts upload is not stalled. A server FIN leaves
+/// the client free to keep sending, and that bridge ends on client FIN,
+/// cancel, or `uplinkOnly`. These bounds apply once the bridge has closed
+/// its receive side, which closes `to_remote`.
+///
 /// In FIN-WAIT-2 everything is delivered and nothing more goes either way,
 /// and the socket is given `TUN_TCP_LINGER`. Before that the app still has
 /// data to read or a FIN to acknowledge, and the socket is given
@@ -3536,7 +3616,12 @@ fn abort_stalled_closed_tcp_flows(
     for (handle, flow) in flows {
         let socket = sockets.get_mut::<tcp::Socket>(*handle);
         let state = socket.state();
-        if state != tcp::State::FinWait2 && !(flow.remote_closed && socket.is_open()) {
+        if (state != tcp::State::FinWait2 && !(flow.remote_closed && socket.is_open()))
+            || flow
+                .to_remote
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+        {
             waits.remove(handle);
             continue;
         }
@@ -4102,8 +4187,10 @@ struct TcpBridgeRuntime {
     stack_tx: mpsc::Sender<StackEvent>,
     download_serial: Arc<tokio::sync::Mutex<()>>,
     upload_policy: TcpUploadBridgePolicy,
-    /// The inbound's bound on a flow whose client has finished sending.
-    downlink_only: Duration,
+    /// Policy values are whole seconds. Store both half-close bounds
+    /// in the space of one Duration on every relay.
+    downlink_only_secs: u64,
+    uplink_only_secs: u64,
 }
 
 /// A TCP flow whose outbound is open: what its relay holds for as long as the
@@ -4626,7 +4713,8 @@ async fn open_tcp_bridge(
         stack_tx: context.stack_tx,
         download_serial: context.tcp_download_serial,
         upload_policy,
-        downlink_only: context.inbound_policy.downlink_only,
+        downlink_only_secs: context.inbound_policy.downlink_only.as_secs(),
+        uplink_only_secs: context.inbound_policy.uplink_only.as_secs(),
     };
     let timing = match (tcp_timing_start, tcp_open_duration_ms) {
         (Some(start), Some(open_duration_ms)) => Some(Box::new(TcpFirstByteTimingEnabled::new(
@@ -4739,6 +4827,7 @@ where
     let mut pending_download: Option<PendingDownload<'_>> = None;
     let mut remote_read_end = None;
     let mut upload_open = true;
+    let mut download_open = true;
     let mut active_idle_timeout = idle_timeout;
     let upload_policy = runtime.upload_policy;
     let mut upload_batch = BytesMut::new();
@@ -4797,10 +4886,40 @@ where
             if pending_download.is_none() {
                 if let Some(end) = remote_read_end.take() {
                     match end {
-                        RemoteReadEnd::Closed => runtime.tun.record_tcp_remote_closed(),
-                        RemoteReadEnd::Failed => runtime.tun.record_tcp_remote_read_error(),
+                        RemoteReadEnd::Closed => {
+                            runtime.tun.record_tcp_remote_closed();
+                            download_open = false;
+                            // The last bytes are already queued. FIN follows
+                            // them. Upload continues until the client finishes,
+                            // the flow is cancelled, or uplinkOnly elapses.
+                            if !upload_open || !client_upload_allowed {
+                                break 'bridge TcpBridgeTermination::Graceful;
+                            }
+                            // The stack channel can be full. Continue polling
+                            // the upload and cancellation while FIN waits.
+                            pending_download = Some(Box::pin(await_with_optional_timeout(
+                                operation_timeout,
+                                async {
+                                    runtime
+                                        .stack_tx
+                                        .send(StackEvent::RemoteHalfClosed { handle, generation })
+                                        .await
+                                        .map_err(|_| ())
+                                },
+                            )));
+                            active_idle_timeout =
+                                idle_timeout.min(Duration::from_secs(runtime.uplink_only_secs));
+                            idle_sleep
+                                .as_mut()
+                                .reset(TokioInstant::now() + active_idle_timeout);
+                        }
+                        RemoteReadEnd::Failed => {
+                            // A failed read is not a half-close. Stop both
+                            // directions and let the caller clean up.
+                            runtime.tun.record_tcp_remote_read_error();
+                            break 'bridge TcpBridgeTermination::Graceful;
+                        }
                     }
-                    break 'bridge TcpBridgeTermination::Graceful;
                 }
             }
             tokio::select! {
@@ -4818,10 +4937,13 @@ where
                         Ok(true) => {},
                         Ok(false) => {
                             upload_open = false;
+                            if !download_open {
+                                break 'bridge TcpBridgeTermination::Graceful;
+                            }
                             // Packet-up transports may leave their independent
                             // download open after upload EOF. Apply the configured
                             // one-direction inactivity bound, refreshed by replies.
-                            active_idle_timeout = idle_timeout.min(runtime.downlink_only);
+                            active_idle_timeout = idle_timeout.min(Duration::from_secs(runtime.downlink_only_secs));
                         },
                         Err(()) => break 'bridge TcpBridgeTermination::Graceful,
                     }
@@ -4835,7 +4957,7 @@ where
                     }
                     idle_sleep.as_mut().reset(TokioInstant::now() + active_idle_timeout);
                 }
-                (data, end) = read_remote_batch(remote_reader, TCP_DOWNLOAD_CHUNK_SIZE), if pending_download.is_none() => {
+                (data, end) = read_remote_batch(remote_reader, TCP_DOWNLOAD_CHUNK_SIZE), if pending_download.is_none() && download_open => {
                     remote_read_end = end;
                     let read = data.len();
                     if read == 0 {
@@ -7838,6 +7960,16 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn half_close_state_does_not_enlarge_every_tcp_flow() {
+        let flow = std::mem::size_of::<TcpFlow>();
+        let runtime = std::mem::size_of::<TcpBridgeRuntime>();
+        println!("TcpFlow {flow} bytes, TcpBridgeRuntime {runtime} bytes");
+        assert!(flow <= 136);
+        assert!(runtime <= 72);
+    }
+
     /// The size of the future an async function of that many arguments
     /// returns, without calling it.
     macro_rules! returned_size {
@@ -10724,6 +10856,10 @@ mod tests {
                 data: Bytes::from_static(b"stale"),
                 delivery: DownloadDelivery::test(),
             },
+            StackEvent::RemoteHalfClosed {
+                handle,
+                generation: 1,
+            },
             StackEvent::RemoteClosed {
                 handle,
                 generation: 1,
@@ -10745,6 +10881,7 @@ mod tests {
 
         let flow = tcp_flows.get(&handle).unwrap();
         assert!(!flow.remote_open);
+        assert!(flow_budget_state.tcp_half_closed.is_empty());
         assert_eq!(flow.upload_queue_packets, None);
         assert!(!flow.remote_closed);
         assert!(!flow.remote_aborted);
@@ -11373,6 +11510,155 @@ mod tests {
             harness.resets_and_forgets_the_flow(),
             "the app was not told the connection is gone, or the flow kept its place"
         );
+    }
+
+    #[test]
+    fn backpressured_upload_survives_time_wait_expiry() {
+        let mut h = TcpCloseHarness::established();
+        let tun = TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        });
+        let (sender, mut rx) = mpsc::channel(1);
+        sender
+            .try_send(StackToRemoteData::untracked(Bytes::from_static(b"busy")))
+            .unwrap();
+        let flow = h.tcp_flows.get_mut(&h.handle).unwrap();
+        flow.to_remote = Some(sender);
+        flow.remote_open = true;
+        flow.upload_max_bytes = 2;
+        assert_eq!(h.flow_budget_state.tcp_half_closed.capacity(), 0);
+        let mut udp = HashMap::new();
+        try_apply_stack_event(
+            StackEvent::RemoteHalfClosed {
+                handle: h.handle,
+                generation: TcpCloseHarness::GENERATION,
+            },
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+            &mut udp,
+            &mut h.device,
+        )
+        .unwrap();
+        h.remote_closes_after(b"");
+        h.client_acknowledges(2);
+        h.device.push_inbound(Bytes::from(build_ipv4_tcp_packet(
+            TcpCloseHarness::CLIENT_IP,
+            TcpCloseHarness::CLIENT_PORT,
+            TcpCloseHarness::SERVER_IP,
+            TcpCloseHarness::SERVER_PORT,
+            h.client_seq,
+            h.server_seq + 2,
+            TCP_ACK | 0x01,
+            b"tail",
+        )));
+        let now = Instant::now();
+        h.iface.poll(now, &mut h.device, &mut h.sockets);
+        assert_eq!(h.state(), tcp::State::TimeWait);
+        let ack = h.device.pop_outbound().expect("final ACK before parking");
+        let tcp = ipv4_tcp_header_and_payload(&ack).unwrap();
+        assert_eq!(tcp[13] & TCP_ACK, TCP_ACK);
+        assert_eq!(tcp[8..12], (h.client_seq + 5).to_be_bytes());
+        read_socket_data_to_remote(
+            &tun,
+            &mut h.sockets,
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+        );
+        let ring = h
+            .sockets
+            .get_mut::<tcp::Socket>(h.handle)
+            .peek(4)
+            .unwrap()
+            .as_ptr();
+        cleanup_closed_tcp_flows(&mut h.sockets, &mut h.tcp_flows, &mut h.flow_budget_state);
+        let parked = h
+            .flow_budget_state
+            .tcp_half_closed
+            .get_mut(&h.handle)
+            .unwrap()
+            .as_mut()
+            .unwrap();
+        assert_eq!(parked.peek(4).unwrap().as_ptr(), ring);
+        assert_eq!(parked.send_capacity(), 0);
+        assert_eq!(h.flow_budget_state.pending_upload_bytes(), 0);
+        h.iface.poll(
+            now + smoltcp::time::Duration::from_secs(30),
+            &mut h.device,
+            &mut h.sockets,
+        );
+        assert_eq!(h.state(), tcp::State::Closed);
+        assert_eq!(rx.try_recv().unwrap().data.as_ref(), b"busy");
+        read_socket_data_to_remote(
+            &tun,
+            &mut h.sockets,
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+        );
+        // An in-flight batch holds the entire two-byte flow budget.
+        // Moving the ring must not let the next batch escape that limit.
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.data.as_ref(), b"ta");
+        assert_eq!(h.flow_budget_state.pending_upload_bytes(), 2);
+        read_socket_data_to_remote(
+            &tun,
+            &mut h.sockets,
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+        );
+        assert!(rx.is_empty());
+        drop(first);
+        read_socket_data_to_remote(
+            &tun,
+            &mut h.sockets,
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+        );
+        assert_eq!(rx.try_recv().unwrap().data.as_ref(), b"il");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(h.flow_budget_state.pending_upload_bytes(), 0);
+        assert!(h.flow_budget_state.tcp_half_closed[&h.handle].is_none());
+        cleanup_closed_tcp_flows(&mut h.sockets, &mut h.tcp_flows, &mut h.flow_budget_state);
+        assert_eq!(h.tcp_flows.len(), 1, "writer has not finished yet");
+        try_apply_stack_event(
+            StackEvent::RemoteClosed {
+                handle: h.handle,
+                generation: TcpCloseHarness::GENERATION,
+            },
+            &mut h.tcp_flows,
+            &mut h.flow_budget_state,
+            &mut udp,
+            &mut h.device,
+        )
+        .unwrap();
+        cleanup_closed_tcp_flows(&mut h.sockets, &mut h.tcp_flows, &mut h.flow_budget_state);
+        assert!(h.tcp_flows.is_empty());
+        assert!(h.flow_budget_state.tcp_half_closed.is_empty());
+    }
+
+    #[test]
+    fn a_half_closed_upload_is_not_reset_while_its_bridge_still_accepts_it() {
+        let mut harness = TcpCloseHarness::established();
+        // The linger tests drop the bridge receiver. This one still accepts
+        // upload, as the relay does after a server FIN.
+        let (to_remote, _bridge) = mpsc::channel(1);
+        harness
+            .tcp_flows
+            .get_mut(&harness.handle)
+            .unwrap()
+            .to_remote = Some(to_remote);
+        harness.remote_closes_after(b"");
+        harness.client_acknowledges(2);
+        assert_eq!(harness.state(), tcp::State::FinWait2);
+
+        let mut waits = HashMap::new();
+        let start = TokioInstant::now();
+        assert!(!harness.sweep(&mut waits, start + TUN_TCP_LINGER));
+        assert!(waits.is_empty());
+        assert_eq!(harness.state(), tcp::State::FinWait2);
     }
 
     #[test]

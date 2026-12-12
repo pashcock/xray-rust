@@ -150,6 +150,62 @@ fn add_flow(
     handle
 }
 
+#[tokio::test]
+async fn remote_read_error_ends_the_flow_without_a_half_close() {
+    let (stack_tx, mut events) = mpsc::channel(1);
+    let (_client, mut upload) = mpsc::channel(1);
+    let (_stop, mut shutdown) = watch::channel(false);
+    let (_host, mut close) = watch::channel(false);
+    let runtime = TcpBridgeRuntime {
+        tun: Arc::new(TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        })),
+        stack_tx,
+        download_serial: Arc::default(),
+        upload_policy: LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY,
+        downlink_only_secs: 30,
+        uplink_only_secs: 30,
+    };
+    let mut reader = FramedReader(VecDeque::from([ReadStep::End(RemoteReadEnd::Failed)]));
+    let target = Target::new(
+        RoutingTargetAddr::Domain("test.example".to_owned()),
+        443,
+        RoutingNetwork::Tcp,
+    );
+    let handle = add_flow(&mut SocketSet::new(Vec::new()), &mut HashMap::new());
+    let termination = tokio::time::timeout(
+        Duration::from_secs(1),
+        bridge_tcp_flow_loop(
+            handle,
+            1,
+            &target,
+            &runtime,
+            &mut upload,
+            &mut shutdown,
+            &mut reader,
+            &mut tokio::io::sink(),
+            None,
+            &mut TcpFirstByteTimingDisabled,
+            Duration::from_secs(300),
+            None,
+            true,
+            &mut close,
+            &ConnectionTraffic::default(),
+        ),
+    )
+    .await
+    .expect("failed read must end the flow with the upload still open");
+    assert_eq!(termination, TcpBridgeTermination::Graceful);
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let stats = runtime.tun.stats().await;
+    assert_eq!(stats.tcp_remote_read_errors, 1);
+    assert_eq!(stats.tcp_remote_closed_events, 0);
+}
+
 fn data_event(handle: SocketHandle, data: &'static [u8]) -> StackEvent {
     StackEvent::RemoteData {
         handle,
