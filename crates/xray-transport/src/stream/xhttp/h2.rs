@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{ready, Context, Poll, Waker};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{FlowControl, Ping, PingPong, Reason, RecvStream, SendStream};
@@ -1249,7 +1249,9 @@ impl ReceivedBody {
                 break;
             }
             if remaining < chunk.len() {
-                output.put_slice(&chunk.split_to(remaining));
+                // Borrow the prefix so short reads never clone the shared frame.
+                output.put_slice(&chunk[..remaining]);
+                chunk.advance(remaining);
                 self.queued -= remaining;
                 break;
             }
