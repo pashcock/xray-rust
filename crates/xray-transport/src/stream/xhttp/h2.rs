@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::FutureExt;
 use h2::client::{self, ResponseFuture, SendRequest};
 use h2::{FlowControl, Ping, PingPong, Reason, RecvStream, SendStream};
-use http::{HeaderMap, Method, Request, StatusCode};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::task::JoinHandle;
@@ -309,18 +309,29 @@ impl H2Client {
             .send_request(request, end_on_headers)
             .map_err(|source| protocol_error("request HEADERS could not be sent", source))?;
 
-        // Counted from before the response can arrive.
-        let unread = self
-            .streams
-            .as_ref()
-            .map(|streams| streams.register(response.stream_id().as_u32()));
         let shared = Arc::new(SharedSend::new(send, end_on_headers));
+        let (response, unread) = match &self.streams {
+            Some(streams) => {
+                let id = response.stream_id().as_u32();
+                let state = Arc::new(Mutex::new(GatedResponse::Waiting(response)));
+                let reset_state = Arc::clone(&state);
+                let reset_send = Arc::clone(&shared);
+                let unread = streams.register(
+                    id,
+                    Some(Box::new(move || {
+                        GatedResponse::cancel(&reset_state, &reset_send)
+                    })),
+                );
+                (ResponseHead::Gated(state), Some(unread))
+            }
+            None => (ResponseHead::Direct(Some(response)), None),
+        };
         Ok((
             H2Upload {
                 shared: Arc::clone(&shared),
             },
             H2PendingResponse {
-                response: Some(response),
+                response,
                 shared,
                 response_is_bodyless,
                 cancel_on_drop: true,
@@ -908,7 +919,7 @@ impl AsyncWrite for H2Upload {
 /// Dropping this value cancels the request, including a live upload half.
 #[derive(Debug)]
 pub struct H2PendingResponse {
-    response: Option<ResponseFuture>,
+    response: ResponseHead,
     shared: Arc<SharedSend>,
     response_is_bodyless: bool,
     cancel_on_drop: bool,
@@ -916,14 +927,83 @@ pub struct H2PendingResponse {
     unread: Option<StreamUnread>,
 }
 
+#[derive(Debug)]
+enum ResponseHead {
+    Direct(Option<ResponseFuture>),
+    Gated(Arc<Mutex<GatedResponse>>),
+}
+
+/// Owns the receive resources that a stall reset must discard. Opening
+/// HEADERS and transferring reset responsibility use the same lock.
+#[derive(Debug)]
+enum GatedResponse {
+    Waiting(ResponseFuture),
+    Reading {
+        received: Arc<Mutex<ReceivedBody>>,
+        flow: FlowControl,
+    },
+    Done,
+    Reset,
+}
+
+impl GatedResponse {
+    fn cancel(state: &Mutex<Self>, shared: &SharedSend) {
+        let previous = std::mem::replace(&mut *lock_response(state), Self::Reset);
+        shared.cancel();
+        match previous {
+            Self::Waiting(response) => {
+                // h2 can return already queued HEADERS after CANCEL. Drop
+                // their RecvStream to discard queued DATA and return its
+                // capacity even while the upload still owns a send handle.
+                drop(response.now_or_never());
+            }
+            Self::Reading { received, mut flow } => reset_received(&received, &mut flow),
+            Self::Done | Self::Reset => {}
+        }
+    }
+}
+
 impl H2PendingResponse {
     /// Waits for and validates the final response HEADERS.
     pub async fn open(mut self) -> Result<H2ResponseBody, H2Error> {
-        let Some(response) = self.response.take() else {
-            self.cancel_on_drop = false;
-            return Err(H2Error::ResponseConsumed);
+        let gated = match &mut self.response {
+            ResponseHead::Direct(response) => {
+                let Some(response) = response.take() else {
+                    self.cancel_on_drop = false;
+                    return Err(H2Error::ResponseConsumed);
+                };
+                let response = response.await;
+                return self.accept_head(response);
+            }
+            ResponseHead::Gated(gated) => Arc::clone(gated),
         };
-        let response = match response.await {
+        poll_fn(|cx| {
+            let mut state = lock_response(&gated);
+            let GatedResponse::Waiting(response) = &mut *state else {
+                return Poll::Ready(Err(stalled_response_error()));
+            };
+            if self.unread.as_ref().is_some_and(StreamUnread::was_reset) {
+                return Poll::Ready(Err(stalled_response_error()));
+            }
+            let response = ready!(Pin::new(response).poll(cx));
+            let body = self.accept_head(response);
+            *state =
+                match body.as_ref().ok().and_then(|body| {
+                    Some((Arc::clone(body.received.as_ref()?), body.flow.clone()?))
+                }) {
+                    Some((received, flow)) => GatedResponse::Reading { received, flow },
+                    None => GatedResponse::Done,
+                };
+            Poll::Ready(body)
+        })
+        .await
+    }
+
+    fn accept_head(
+        &mut self,
+        response: Result<Response<RecvStream>, h2::Error>,
+    ) -> Result<H2ResponseBody, H2Error> {
+        let response = match response {
             Ok(response) => response,
             Err(source) => {
                 self.shared.cancel();
@@ -963,36 +1043,6 @@ impl H2PendingResponse {
             self.bdp.take(),
         );
         body.unread = self.unread.take();
-        if let (Some(unread), Some(received)) = (&body.unread, &body.received) {
-            // A gate that resets this stream, because its reader took nothing
-            // while others waited, drops what it holds unread and fails the
-            // reader.
-            let received = Arc::clone(received);
-            let shared = Arc::clone(&body.shared);
-            let mut flow = body.flow.clone();
-            unread.on_reset(Box::new(move || {
-                {
-                    let mut guard = lock_received(&received);
-                    // The connection gets back the credit of what is dropped
-                    // here: the reader that would have returned it may never
-                    // read again.
-                    let dropped: usize = guard.chunks.iter().map(Bytes::len).sum();
-                    if let Some(flow) = flow.as_mut() {
-                        let _ = flow.release_capacity(dropped);
-                    }
-                    guard.chunks.clear();
-                    guard.block = BytesMut::new();
-                    guard.end = Some(ReceivedEnd::Failed(
-                        "HTTP/2 response reset: its reader took nothing while the read gate was closed"
-                            .to_owned(),
-                    ));
-                    if let Some(reader) = guard.reader.take() {
-                        reader.wake();
-                    }
-                }
-                shared.cancel();
-            }));
-        }
         Ok(body)
     }
 }
@@ -1000,7 +1050,10 @@ impl H2PendingResponse {
 impl Drop for H2PendingResponse {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            self.shared.cancel();
+            match &self.response {
+                ResponseHead::Direct(_) => self.shared.cancel(),
+                ResponseHead::Gated(state) => GatedResponse::cancel(state, &self.shared),
+            }
         }
     }
 }
@@ -1017,7 +1070,6 @@ pub struct H2ResponseBody {
     received: Option<Arc<Mutex<ReceivedBody>>>,
     flow: Option<FlowControl>,
     drain: Option<JoinHandle<()>>,
-    pending: Bytes,
     trailers: Option<HeaderMap>,
     eof: bool,
     failure: Option<String>,
@@ -1042,6 +1094,7 @@ const RECEIVED_BLOCK_SIZE: usize = 16 * 1024;
 #[derive(Debug, Default)]
 struct ReceivedBody {
     chunks: VecDeque<Bytes>,
+    queued: usize,
     /// The rest of the block the last waiting frame was copied into; empty
     /// whenever nothing waits, so an idle response holds no block.
     block: BytesMut,
@@ -1053,6 +1106,7 @@ impl ReceivedBody {
     /// Queues a frame for the reader. One that has to wait behind others is
     /// copied out of h2's read buffer, end to end into shared blocks.
     fn push(&mut self, chunk: Bytes) {
+        self.queued += chunk.len();
         if self.chunks.is_empty() {
             self.chunks.push_back(chunk);
             return;
@@ -1072,11 +1126,27 @@ impl ReceivedBody {
     /// The next frame for the reader. With nothing left waiting, the block
     /// goes too: the frames still in it keep it only as long as they live.
     fn pop(&mut self) -> Option<Bytes> {
-        let chunk = self.chunks.pop_front();
+        let chunk = self.chunks.pop_front()?;
+        self.queued -= chunk.len();
         if self.chunks.is_empty() {
             self.block = BytesMut::new();
         }
-        chunk
+        Some(chunk)
+    }
+
+    fn copy_to(&mut self, output: &mut ReadBuf<'_>) {
+        while let Some(chunk) = self.chunks.front_mut() {
+            let remaining = output.remaining();
+            if remaining == 0 {
+                break;
+            }
+            if remaining < chunk.len() {
+                output.put_slice(&chunk.split_to(remaining));
+                self.queued -= remaining;
+                break;
+            }
+            output.put_slice(&self.pop().expect("front chunk exists"));
+        }
     }
 }
 
@@ -1084,12 +1154,39 @@ impl ReceivedBody {
 enum ReceivedEnd {
     Trailers(Option<HeaderMap>),
     Failed(String),
+    Reset,
 }
 
-fn lock_received(received: &Mutex<ReceivedBody>) -> MutexGuard<'_, ReceivedBody> {
-    received
+const STALLED_RESPONSE: &str =
+    "response reset: its reader took nothing while the read gate was closed";
+
+fn stalled_response_error() -> H2Error {
+    protocol_error(STALLED_RESPONSE, Reason::CANCEL.into())
+}
+
+fn lock_response<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn reset_received(received: &Mutex<ReceivedBody>, flow: &mut FlowControl) {
+    let (dropped, reader) = {
+        let mut guard = lock_response(received);
+        let dropped = guard.queued;
+        let reader = guard.reader.take();
+        *guard = ReceivedBody {
+            end: Some(ReceivedEnd::Reset),
+            ..Default::default()
+        };
+        (dropped, reader)
+    };
+    if dropped > 0 {
+        let _ = flow.release_capacity(dropped);
+    }
+    if let Some(reader) = reader {
+        reader.wake();
+    }
 }
 
 /// Moves response DATA out of h2 as it arrives.
@@ -1112,7 +1209,7 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
         };
         let mut next = Some(first);
         let mut failure = None;
-        let mut guard = lock_received(&received);
+        let mut guard = lock_response(&received);
         while let Some(data) = next.take() {
             match data {
                 Ok(chunk) if chunk.is_empty() => {}
@@ -1132,17 +1229,22 @@ async fn drain_response(mut recv: RecvStream, received: Arc<Mutex<ReceivedBody>>
             // no-op waker that the next real poll replaces before it waits.
             next = recv.data().now_or_never().flatten();
         }
-        if let Some(reader) = guard.reader.take() {
+        let reader = guard.reader.take();
+        drop(guard);
+        if let Some(reader) = reader {
             reader.wake();
         }
-        drop(guard);
         if let Some(failure) = failure {
             break ReceivedEnd::Failed(failure);
         }
     };
-    let mut guard = lock_received(&received);
-    guard.end = Some(end);
-    if let Some(reader) = guard.reader.take() {
+    let mut guard = lock_response(&received);
+    if guard.end.is_none() {
+        guard.end = Some(end);
+    }
+    let reader = guard.reader.take();
+    drop(guard);
+    if let Some(reader) = reader {
         reader.wake();
     }
 }
@@ -1160,7 +1262,6 @@ impl H2ResponseBody {
                 received: None,
                 flow: None,
                 drain: None,
-                pending: Bytes::new(),
                 trailers: None,
                 eof: true,
                 failure: None,
@@ -1177,7 +1278,6 @@ impl H2ResponseBody {
             received: Some(received),
             flow: Some(flow),
             drain: Some(drain),
-            pending: Bytes::new(),
             trailers: None,
             eof: false,
             failure: None,
@@ -1208,6 +1308,11 @@ impl Drop for H2ResponseBody {
     fn drop(&mut self) {
         if !self.eof {
             self.shared.cancel();
+            if let (Some(_), Some(received), Some(flow)) =
+                (&self.unread, &self.received, &mut self.flow)
+            {
+                reset_received(received, flow);
+            }
         }
         // Dropping the receive stream with the flow-control handle returns
         // any unread credit to the connection.
@@ -1234,31 +1339,21 @@ impl AsyncRead for H2ResponseBody {
             )));
         }
 
-        let mut copied = 0;
-        loop {
-            if !this.pending.is_empty() {
-                let take = this.pending.len().min(output.remaining());
-                output.put_slice(&this.pending[..take]);
-                this.pending = this.pending.slice(take..);
-                copied += take;
-                if output.remaining() == 0 {
-                    break;
-                }
-                continue;
-            }
-            let Some(received) = this.received.as_ref() else {
-                this.eof = true;
-                break;
-            };
-            let mut guard = lock_received(received);
-            if let Some(chunk) = guard.pop() {
-                drop(guard);
-                this.pending = chunk;
-                continue;
-            }
-            if copied > 0 {
-                break;
-            }
+        let Some(received) = this.received.as_ref() else {
+            this.eof = true;
+            return Poll::Ready(Ok(()));
+        };
+        let mut guard = lock_response(received);
+        let copied = guard.queued.min(output.remaining());
+        if this
+            .unread
+            .as_ref()
+            .is_some_and(|unread| !unread.consumed(copied))
+        {
+            drop(guard);
+            return Poll::Ready(Err(this.fail(format!("HTTP/2 {STALLED_RESPONSE}"))));
+        }
+        if copied == 0 {
             match guard.end.take() {
                 Some(ReceivedEnd::Trailers(trailers)) => {
                     drop(guard);
@@ -1273,29 +1368,28 @@ impl AsyncRead for H2ResponseBody {
                     drop(guard);
                     return Poll::Ready(Err(this.fail(message)));
                 }
+                Some(ReceivedEnd::Reset) => {
+                    drop(guard);
+                    return Poll::Ready(Err(this.fail(format!("HTTP/2 {STALLED_RESPONSE}"))));
+                }
                 None => {
                     guard.reader = Some(cx.waker().clone());
                     return Poll::Pending;
                 }
             }
         }
+        guard.copy_to(output);
+        drop(guard);
 
-        if copied > 0 {
-            let release = match this.flow.as_mut() {
-                Some(flow) => flow.release_capacity(copied),
-                None => Ok(()),
-            };
-            if let Err(source) = release {
+        if let Some(flow) = this.flow.as_mut() {
+            if let Err(source) = flow.release_capacity(copied) {
                 return Poll::Ready(Err(
                     this.fail(format!("HTTP/2 response flow control failed: {source}"))
                 ));
             }
-            if let Some(unread) = &this.unread {
-                unread.consumed(copied);
-            }
-            if let Some(bdp) = &this.bdp {
-                bdp.record_data(copied);
-            }
+        }
+        if let Some(bdp) = &this.bdp {
+            bdp.record_data(copied);
         }
         Poll::Ready(Ok(()))
     }

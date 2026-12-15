@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout, Duration, Instant};
 
 use xray_transport::stream::xhttp_h2_test_only::{
-    connect_h2_with_gate, H2Client, H2ReceiveWindow, ReadGate,
+    connect_h2_with_gate, H2Client, H2Error, H2ReceiveWindow, ReadGate,
 };
 
 const MIB: u32 = 1024 * 1024;
@@ -486,6 +486,120 @@ async fn stalled_downloads_that_freeze_the_gate_are_reset() {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
         }
         watch.abort();
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_responses_are_reset_before_open() {
+    within(async {
+        const STREAMS: usize = 8;
+        const LIMIT: usize = STREAMS * MIB as usize;
+        let gate = ReadGate::new(LIMIT);
+        let window = H2ReceiveWindow::Adaptive {
+            initial: MIB,
+            max: 4 * MIB,
+            connection: LIMIT as u32,
+        };
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (client, mut accepted) = pair(client_io, server_io, window, Some(gate.clone())).await;
+        let mut unopened = Vec::new();
+        let mut sends = Vec::new();
+        for _ in 0..STREAMS {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri("http://example.test/unopened")
+                .body(())
+                .unwrap();
+            unopened.push(client.start_fixed(request, Bytes::new()).await.unwrap());
+            let mut respond = accepted.recv().await.unwrap();
+            sends.push(respond.send_response(ok(), false).unwrap());
+        }
+
+        let data = Bytes::from(vec![7; MIB as usize]);
+        for send in &mut sends {
+            send.send_data(data.clone(), false).unwrap();
+        }
+        sleep(Duration::from_millis(500)).await;
+        assert!(gate.is_closed());
+        assert_eq!(
+            (gate.unread(), gate.held(), gate.resets()),
+            (LIMIT, LIMIT, 0)
+        );
+
+        timeout(Duration::from_secs(6), async {
+            for send in &mut sends {
+                let reason = poll_fn(|cx| send.poll_reset(cx)).await.unwrap();
+                assert_eq!(reason, h2::Reason::CANCEL);
+            }
+        })
+        .await
+        .expect("the server did not see CANCEL before opening the responses");
+        assert!(!gate.is_closed());
+        assert_eq!(
+            (gate.unread(), gate.held(), gate.resets()),
+            (0, 0, STREAMS as u64)
+        );
+
+        // The stalled responses used the entire connection window. Verify
+        // that the peer has credit again while we still hold them unopened.
+        timeout(Duration::from_secs(2), async {
+            let (body, send) = open(&client, &mut accepted).await;
+            let ((), read) = tokio::join!(send_all(send, MIB as usize), read_all(body));
+            assert_eq!(read, MIB as usize);
+        })
+        .await
+        .expect("the replacement response did not receive connection credit");
+
+        for pending in unopened {
+            match timeout(Duration::from_secs(1), pending.open())
+                .await
+                .expect("opening a reset response timed out")
+            {
+                Err(H2Error::Protocol { source, .. }) => {
+                    assert_eq!(source.reason(), Some(h2::Reason::CANCEL));
+                }
+                Ok(mut body) => {
+                    let mut byte = [0];
+                    let error = timeout(Duration::from_secs(1), body.read(&mut byte))
+                        .await
+                        .expect("reading a reset response timed out")
+                        .expect_err("a reset response must fail before returning any DATA");
+                    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                    assert_eq!(byte, [0]);
+                }
+                Err(error) => panic!("expected CANCEL, got {error}"),
+            }
+        }
+        assert_eq!((gate.unread(), gate.held()), (0, 0));
+    })
+    .await;
+}
+
+/// A partially read frame must stay in the queue the gate can discard.
+/// Otherwise the next read can return the tail even after a reset.
+#[tokio::test(start_paused = true)]
+async fn a_stall_reset_discards_the_tail_of_a_partly_read_frame() {
+    within(async {
+        let gate = ReadGate::new(CHUNK);
+        let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        let (client, mut accepted) = pair(client_io, server_io, WINDOWS, Some(gate.clone())).await;
+        let (mut body, mut send) = open(&client, &mut accepted).await;
+        send.send_data(Bytes::from(vec![7; CHUNK]), false).unwrap();
+        assert_eq!(body.read_u8().await.unwrap(), 7);
+        assert!(gate.is_closed());
+        assert_eq!(gate.unread(), CHUNK - 1);
+        let reason = timeout(Duration::from_secs(6), poll_fn(|cx| send.poll_reset(cx)))
+            .await
+            .expect("stalled response did not reset")
+            .unwrap();
+        assert_eq!(reason, h2::Reason::CANCEL);
+        assert_eq!(
+            body.read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert_eq!((gate.unread(), gate.held(), gate.resets()), (0, 0, 1));
+        assert!(!gate.is_closed());
     })
     .await;
 }

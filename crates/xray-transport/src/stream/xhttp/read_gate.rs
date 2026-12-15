@@ -192,12 +192,8 @@ impl ReadGate {
         false
     }
 
-    fn add(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let now = self.counted.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        if now < self.limit || self.closed.load(Ordering::SeqCst) {
+    fn close_if_full(&self) {
+        if self.closed.load(Ordering::SeqCst) {
             return;
         }
         let mut waiting = lock(&self.waiting);
@@ -321,9 +317,7 @@ impl ReadGate {
         for connection in self.connections() {
             for (&id, stream) in lock(&connection.streams).iter() {
                 let state = lock(stream);
-                if state.unread > 0
-                    && now.saturating_duration_since(state.last_progress) >= STALL_AFTER
-                {
+                if state.is_stalled(now) {
                     stalled.push((
                         Arc::clone(&connection),
                         id,
@@ -347,15 +341,19 @@ impl ReadGate {
         for (connection, id, stream, _) in stalled {
             let (left, handle) = {
                 let mut state = lock(&stream);
-                state.was_reset = true;
+                // A reader may have resumed or dropped since the scan.
+                if !state.is_stalled(now) {
+                    continue;
+                }
+                state.status = StreamStatus::Reset;
                 (std::mem::take(&mut state.unread), state.reset.take())
             };
             lock(&connection.streams).remove(&id);
-            self.release(left);
             if let Some(handle) = handle {
                 handle();
             }
             self.resets.fetch_add(1, Ordering::Relaxed);
+            self.release(left);
             reset += left;
         }
         reset
@@ -385,8 +383,22 @@ struct StreamState {
     last_progress: Instant,
     /// Ends the stream when its reader stalled; `None` once used.
     reset: Option<ResetStream>,
-    /// The gate reset the stream: DATA still arriving counts nothing.
-    was_reset: bool,
+    status: StreamStatus,
+}
+
+impl StreamState {
+    fn is_stalled(&self, now: Instant) -> bool {
+        self.status == StreamStatus::Open
+            && self.unread > 0
+            && now.saturating_duration_since(self.last_progress) >= STALL_AFTER
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamStatus {
+    Open,
+    Reset,
+    Dropped,
 }
 
 /// The streams of one connection whose DATA counts against its gate.
@@ -419,12 +431,12 @@ impl ConnectionStreams {
 
     /// Counts the DATA of stream `id` from now until the returned reader
     /// goes away. Register a stream before its response can arrive.
-    pub(crate) fn register(self: &Arc<Self>, id: u32) -> StreamUnread {
+    pub(crate) fn register(self: &Arc<Self>, id: u32, reset: Option<ResetStream>) -> StreamUnread {
         let state = Arc::new(Mutex::new(StreamState {
             unread: 0,
             last_progress: Instant::now(),
-            reset: None,
-            was_reset: false,
+            reset,
+            status: StreamStatus::Open,
         }));
         lock(&self.streams).insert(id, Arc::clone(&state));
         StreamUnread {
@@ -440,14 +452,18 @@ impl ConnectionStreams {
         let Some(stream) = lock(&self.streams).get(&id).cloned() else {
             return;
         };
-        {
+        let full = {
             let mut state = lock(&stream);
-            if state.was_reset {
+            if state.status != StreamStatus::Open {
                 return;
             }
+            // Publish both charges before drop or reset can clear this stream.
             state.unread += bytes;
+            self.gate.counted.fetch_add(bytes, Ordering::SeqCst) + bytes >= self.gate.limit
+        };
+        if full {
+            self.gate.close_if_full();
         }
-        self.gate.add(bytes);
         if self.gate.is_closed() {
             self.gate.ensure_watch();
         }
@@ -471,29 +487,40 @@ impl std::fmt::Debug for StreamUnread {
 }
 
 impl StreamUnread {
-    /// What ends the stream if its reader stalls and the gate resets it.
-    pub(crate) fn on_reset(&self, reset: ResetStream) {
-        lock(&self.state).reset = Some(reset);
+    pub(crate) fn was_reset(&self) -> bool {
+        lock(&self.state).status == StreamStatus::Reset
     }
 
-    /// The reader took `bytes`.
-    pub(crate) fn consumed(&self, bytes: usize) {
+    /// Accounts for a read only if it wins the race with a stall reset.
+    pub(crate) fn consumed(&self, bytes: usize) -> bool {
         let taken = {
             let mut state = lock(&self.state);
+            if state.status != StreamStatus::Open {
+                return false;
+            }
+            if bytes == 0 {
+                return true;
+            }
             let taken = state.unread.min(bytes);
             state.unread -= taken;
             state.last_progress = Instant::now();
             taken
         };
         self.connection.gate.release(taken);
+        true
     }
 }
 
 impl Drop for StreamUnread {
     fn drop(&mut self) {
         lock(&self.connection.streams).remove(&self.id);
-        let left = std::mem::take(&mut lock(&self.state).unread);
+        let (left, reset) = {
+            let mut state = lock(&self.state);
+            state.status = StreamStatus::Dropped;
+            (std::mem::take(&mut state.unread), state.reset.take())
+        };
         self.connection.gate.release(left);
+        drop(reset);
     }
 }
 
@@ -583,7 +610,7 @@ mod tests {
     fn counts_data_of_registered_streams_only() {
         let gate = ReadGate::new(1 << 20);
         let connection = ConnectionStreams::new(Arc::clone(&gate));
-        let one = connection.register(1);
+        let one = connection.register(1, None);
         let mut counter = FrameCounter::default();
         let mut wire = Vec::new();
         wire.extend(frame(0x4, 0, 0, &[0; 12])); // SETTINGS
@@ -615,7 +642,7 @@ mod tests {
     fn closes_at_its_limit_and_opens_below_its_reopen_mark() {
         let gate = ReadGate::new(8 * 1024);
         let connection = ConnectionStreams::new(Arc::clone(&gate));
-        let stream = connection.register(1);
+        let stream = connection.register(1, None);
         let mut counter = FrameCounter::default();
         let cx = Context::from_waker(Waker::noop());
         assert!(gate.poll_open(&cx));
@@ -639,7 +666,7 @@ mod tests {
                 .map(|thread| {
                     let connection = Arc::clone(&connection);
                     std::thread::spawn(move || {
-                        let stream = connection.register(thread + 1);
+                        let stream = connection.register(thread + 1, None);
                         for step in 0..2_000usize {
                             let size = 1 + (step * 7919 + round) % (24 * 1024);
                             connection.received(thread + 1, size);
@@ -676,7 +703,7 @@ mod tests {
         {
             let first = paused();
             first.block_on(async {
-                let stream = connection.register(1);
+                let stream = connection.register(1, None);
                 connection.received(1, 64 * 1024);
                 assert!(gate.is_closed());
                 drop(stream);
@@ -686,9 +713,11 @@ mod tests {
         let second = paused();
         let reset = Arc::new(AtomicBool::new(false));
         second.block_on(async {
-            let stream = connection.register(3);
             let flag = Arc::clone(&reset);
-            stream.on_reset(Box::new(move || flag.store(true, Ordering::SeqCst)));
+            let stream = connection.register(
+                3,
+                Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+            );
             connection.received(3, 64 * 1024);
             assert!(gate.is_closed());
             tokio::time::sleep(STALL_AFTER * 3).await;
@@ -717,10 +746,12 @@ mod tests {
                 .unwrap()
         };
         // The stalled stream outlives the first runtime.
-        let stream = connection.register(1);
         let reset = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&reset);
-        stream.on_reset(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        let stream = connection.register(
+            1,
+            Some(Box::new(move || flag.store(true, Ordering::SeqCst))),
+        );
         let first = paused();
         first.block_on(async {
             connection.received(1, 64 * 1024);
@@ -760,7 +791,7 @@ mod tests {
     fn a_stream_that_goes_away_or_is_reset_releases_what_it_held() {
         let gate = ReadGate::new(8 * 1024);
         let connection = ConnectionStreams::new(Arc::clone(&gate));
-        let stream = connection.register(1);
+        let stream = connection.register(1, None);
         connection.received(1, 8 * 1024);
         assert!(gate.is_closed());
         drop(stream);
