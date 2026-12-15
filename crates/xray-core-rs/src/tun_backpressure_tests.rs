@@ -140,6 +140,9 @@ fn add_flow(
             upload_max_bytes: TCP_BRIDGE_FLOW_MAX_BYTES,
             pending_remote: VecDeque::new(),
             pending_remote_bytes: 0,
+            remote_granted_bytes: 0,
+            remote_read_limit: 0,
+            remote_read_full: false,
             has_deferred_remote_data: false,
             pending_remote_delivery: None,
             remote_closed: false,
@@ -163,7 +166,8 @@ async fn remote_read_error_ends_the_flow_without_a_half_close() {
         })),
         stack_tx,
         download_serial: Arc::default(),
-        upload_policy: LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY,
+        upload_policy: LOW_MEMORY_TCP_UPLOAD_BRIDGE_POLICY.batch,
+        first_download_read: TCP_DOWNLOAD_MIN_GRANT,
         downlink_only_secs: 30,
         uplink_only_secs: 30,
     };
@@ -204,6 +208,98 @@ async fn remote_read_error_ends_the_flow_without_a_half_close() {
     let stats = runtime.tun.stats().await;
     assert_eq!(stats.tcp_remote_read_errors, 1);
     assert_eq!(stats.tcp_remote_closed_events, 0);
+}
+
+#[tokio::test]
+async fn remote_half_close_releases_next_read_grant_and_keeps_queued_download() {
+    let mut sockets = SocketSet::new(Vec::new());
+    let mut flows = HashMap::new();
+    let handle = add_flow(&mut sockets, &mut flows);
+    flows.get_mut(&handle).unwrap().remote_read_limit = TCP_DOWNLOAD_MIN_GRANT as u32;
+    let mut budget = FlowBudgetState::new(MOBILE_FLOW_BUDGET_POLICY);
+    let mut udp = HashMap::new();
+    let mut device = PacketDevice::new(1500);
+    let (stack_tx, mut events) = mpsc::channel(1);
+    let (client, mut upload) = mpsc::channel(1);
+    let (_stop, mut shutdown) = watch::channel(false);
+    let (_host, mut close) = watch::channel(false);
+    let runtime = TcpBridgeRuntime {
+        tun: Arc::new(TunEndpoint::new(xray_tun::TunConfig {
+            mtu: 1500,
+            queue_depth: 1,
+        })),
+        stack_tx,
+        download_serial: Arc::default(),
+        upload_policy: MOBILE_TCP_UPLOAD_BRIDGE_POLICY.batch,
+        first_download_read: TCP_DOWNLOAD_MIN_GRANT,
+        downlink_only_secs: 30,
+        uplink_only_secs: 30,
+    };
+    let mut reader = FramedReader(VecDeque::from([
+        ReadStep::Data(Bytes::from(vec![0xa5; TCP_DOWNLOAD_MIN_GRANT])),
+        ReadStep::End(RemoteReadEnd::Closed),
+    ]));
+    let target = Target::new(
+        RoutingTargetAddr::Domain("test.example".to_owned()),
+        443,
+        RoutingNetwork::Tcp,
+    );
+    let mut writer = tokio::io::sink();
+    let mut timing = TcpFirstByteTimingDisabled;
+    let traffic = ConnectionTraffic::default();
+    let mut bridge = Box::pin(bridge_tcp_flow_loop(
+        handle,
+        1,
+        &target,
+        &runtime,
+        &mut upload,
+        &mut shutdown,
+        &mut reader,
+        &mut writer,
+        None,
+        &mut timing,
+        Duration::from_secs(300),
+        None,
+        true,
+        &mut close,
+        &traffic,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(bridge.as_mut().poll(&mut cx).is_pending());
+    try_apply_stack_event(
+        events.try_recv().unwrap(),
+        &mut flows,
+        &mut budget,
+        &mut udp,
+        &mut device,
+    )
+    .unwrap();
+    assert!(flows[&handle].remote_granted_bytes > 0);
+    assert_eq!(
+        budget.tcp_remote.granted_total_bytes,
+        flows[&handle].remote_granted_bytes as usize
+    );
+
+    assert!(bridge.as_mut().poll(&mut cx).is_pending());
+    let fin = events.try_recv().unwrap();
+    assert!(matches!(fin, StackEvent::RemoteHalfClosed { .. }));
+    try_apply_stack_event(fin, &mut flows, &mut budget, &mut udp, &mut device).unwrap();
+    assert!(budget.tcp_half_closed.contains_key(&handle));
+    assert_eq!(flows[&handle].remote_granted_bytes, 0);
+    assert_eq!(budget.tcp_remote.granted_total_bytes, 0);
+    assert_eq!(
+        budget.tcp_remote.download_held_bytes(),
+        TCP_DOWNLOAD_MIN_GRANT
+    );
+    assert_eq!(budget.tcp_remote.download_flow_count, 1);
+    assert!(bridge.as_mut().poll(&mut cx).is_pending());
+
+    drop(client);
+    assert_eq!(
+        bridge.as_mut().poll(&mut cx),
+        Poll::Ready(TcpBridgeTermination::Graceful)
+    );
 }
 
 fn data_event(handle: SocketHandle, data: &'static [u8]) -> StackEvent {
@@ -333,7 +429,7 @@ async fn cancelled_delivery_keeps_one_deferred_chunk_per_flow() {
         panic!("data event")
     };
     assert_eq!(data.as_ref(), b"second");
-    delivery.complete();
+    delivery.complete(TCP_DOWNLOAD_CHUNK_SIZE);
     assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
 }
 
@@ -372,7 +468,7 @@ async fn concurrent_dns_frames_keep_order_and_bound_each_chunk() {
         };
         assert_eq!(data.len(), length);
         received.extend_from_slice(&data);
-        delivery.complete();
+        delivery.complete(TCP_DOWNLOAD_CHUNK_SIZE);
     }
     assert_eq!(received, expected);
     assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
@@ -381,7 +477,7 @@ async fn concurrent_dns_frames_keep_order_and_bound_each_chunk() {
         panic!("data event")
     };
     assert_eq!(data.as_ref(), b"next frame");
-    delivery.complete();
+    delivery.complete(TCP_DOWNLOAD_CHUNK_SIZE);
     assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
 }
 
@@ -440,12 +536,15 @@ fn global_upload_pressure_defers_data_but_not_control_and_recovers() {
     assert!(!budget.pressure_active());
 }
 
+/// The per-flow prefetch of a profile without a download budget. (A frame
+/// split by `send_remote_data` does not follow read limits, so on a profile
+/// with one each chunk waits for the queue to empty.)
 #[tokio::test]
 async fn remote_prefetch_stops_at_256_kib_and_resumes_after_stack_progress() {
     let mut sockets = SocketSet::new(Vec::new());
     let mut flows = HashMap::new();
     let handle = add_flow(&mut sockets, &mut flows);
-    let mut budget = FlowBudgetState::new(MOBILE_FLOW_BUDGET_POLICY);
+    let mut budget = FlowBudgetState::new(DESKTOP_FLOW_BUDGET_POLICY);
     let serial = Arc::new(tokio::sync::Mutex::new(()));
     let (tx, mut rx) = mpsc::channel(8);
     let mut delayed = VecDeque::new();
@@ -483,7 +582,7 @@ async fn remote_prefetch_stops_at_256_kib_and_resumes_after_stack_progress() {
     let consumed = flow.pending_remote.pop_front().unwrap();
     budget.record_pending_remote_dequeue(flow.pending_remote_bytes, consumed.len());
     flow.pending_remote_bytes -= consumed.len();
-    acknowledge_remote_data(flow);
+    acknowledge_remote_data(flow, &mut budget);
     assert!(sender.as_mut().poll(&mut cx).is_pending());
     drain_stack_events(
         &mut rx,
@@ -1036,6 +1135,9 @@ fn tun_tcp_socket_buffers_grow_only_when_the_flow_carries_data() {
             upload_max_bytes: TCP_BRIDGE_FLOW_MAX_BYTES,
             pending_remote: VecDeque::new(),
             pending_remote_bytes: 0,
+            remote_granted_bytes: 0,
+            remote_read_limit: 0,
+            remote_read_full: false,
             has_deferred_remote_data: false,
             pending_remote_delivery: None,
             remote_closed: false,
