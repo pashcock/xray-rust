@@ -126,6 +126,7 @@ pub(crate) enum Routes {
 /// The front of a userspace stack, shared by a WireGuard client and a bare
 /// [`crate::Netstack`]: route checks, flow slots and opens through the actor.
 pub(crate) struct Flows {
+    mtu: u16,
     pub(crate) addresses: Vec<IpAddr>,
     pub(crate) routes: Routes,
     pub(crate) commands: mpsc::Sender<Command>,
@@ -426,7 +427,15 @@ impl Client {
                 .collect(),
         );
         Ok(Self(Arc::new(Owner {
-            flows: Flows::new(config.addresses, routes, commands, stop, wake, limits),
+            flows: Flows::new(
+                config.addresses,
+                routes,
+                commands,
+                stop,
+                wake,
+                limits,
+                config.mtu,
+            ),
             finished: done,
             rebind,
         })))
@@ -513,8 +522,10 @@ impl Flows {
         stop: Stop,
         wake: Arc<Notify>,
         limits: FlowLimits,
+        mtu: u16,
     ) -> Self {
         Self {
+            mtu,
             addresses,
             routes,
             commands,
@@ -680,6 +691,7 @@ impl Flows {
         )
         .await?;
         Ok(UdpSession {
+            mtu: self.mtu,
             remote,
             flow,
             _guard: guard,
@@ -809,6 +821,7 @@ pub enum UdpSendOutcome {
 }
 
 pub struct UdpSession {
+    mtu: u16,
     remote: SocketAddr,
     flow: Arc<Flow>,
     _guard: FlowGuard,
@@ -824,6 +837,10 @@ impl UdpSession {
     /// jumbograms. The stack fragments locally generated packets above MTU.
     pub fn max_payload(&self) -> usize {
         usize::from(u16::MAX) - if self.remote.is_ipv4() { 28 } else { 8 }
+    }
+    /// Largest payload that fits this peer's inner IP packet without fragmentation.
+    pub fn unfragmented_payload_limit(&self) -> usize {
+        usize::from(self.mtu) - if self.remote.is_ipv4() { 28 } else { 48 }
     }
     /// Best-effort send. Use [`Self::send_with_outcome`] to account for local queue drops.
     pub async fn send(&self, payload: &[u8]) -> Result<(), Error> {

@@ -510,9 +510,16 @@ Mux/XUDP and Trojan, and 8094 bytes for native VMess. The 8192-byte limits for
 native Shadowsocks and SOCKS include their framing. For an IPv4 destination,
 that leaves 8153 bytes for `aes-128-gcm`, 8142 for
 `2022-blake3-aes-128-gcm` and 8182 for SOCKS. WireGuard defaults to MTU 1420
-and MASQUE uses 1280. Their inner stacks fragment outgoing UDP above
-`MTU − 28` bytes for IPv4 or `MTU − 48` for IPv6 and reassemble replies.
-They accept up to 65,507 and 65,527 bytes of UDP payload respectively.
+and MASQUE uses 1280. Their inner stacks fit `MTU − 28` bytes of UDP
+payload in one IPv4 packet or `MTU − 48` in one IPv6 packet. These limits
+use the resolved peer's address family.
+
+For TUN traffic above that limit, the core sends an ICMP error back to the
+host for IPv4 packets with DF set and for whole IPv6 packets, including
+atomic fragments. It checks each datagram separately. The inner stacks
+can fragment IPv4 without DF, datagrams reassembled from multiple IP
+fragments and UDP from SOCKS. They reassemble replies and accept up to
+65,507 bytes of UDP payload for IPv4 or 65,527 for IPv6.
 Delivery depends on the peer, network and any other proxy hops. Native
 Hysteria2 fragments UDP over QUIC datagrams.
 

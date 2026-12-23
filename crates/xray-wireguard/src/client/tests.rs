@@ -240,6 +240,7 @@ fn queue_test_client(commands: mpsc::Sender<Command>, udp_limit: usize) -> Clien
         Stop::new(),
         Arc::new(Notify::new()),
         FlowLimits::default(),
+        1420,
     );
     flows.udp = Arc::new(Semaphore::new(udp_limit));
     Client(Arc::new(Owner {
@@ -313,6 +314,7 @@ fn limited_client(limits: FlowLimits) -> (Client, mpsc::Receiver<Command>) {
         Stop::new(),
         Arc::new(Notify::new()),
         limits,
+        1420,
     );
     let client = Client(Arc::new(Owner {
         flows,

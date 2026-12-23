@@ -13,13 +13,17 @@ pub(super) async fn bridge(
     context: TunRuntimeContext,
     from_stack: UdpIngress,
     mut shutdown: watch::Receiver<bool>,
-    first_payload: Bytes,
+    first: InboundDatagram,
     connection: ConnectionLease,
     mut connection_close: watch::Receiver<bool>,
 ) {
     // A full-cone flow shares its client port's session on this outbound,
     // or opens it.
     let cone_node = udp_session_cone_node(outbound.full_cone(&target), key, &target, node);
+    let InboundDatagram {
+        payload: first_payload,
+        dont_fragment,
+    } = first;
     let (first_payload, from_stack, connection) = if cone_node != 0 {
         let led = Box::pin(lead_or_join_udp_leg(
             &context,
@@ -69,16 +73,26 @@ pub(super) async fn bridge(
                 &session,
                 &target,
                 from_stack,
-                first_payload,
+                InboundDatagram {
+                    payload: first_payload,
+                    dont_fragment,
+                },
                 &traffic,
                 UDP_IDLE_TIMEOUT,
                 Some(&context.tun),
                 cone_node != 0,
-                |joined, payload: Bytes, max_payload| {
+                |joined, datagram, max_payload| {
                     let context = &context;
                     let key = joined_flow_key(key, joined);
                     async move {
-                        reject_oversize_udp_datagram(context, key, &payload, max_payload).await;
+                        reject_oversize_udp_datagram(
+                            context,
+                            key,
+                            &datagram.payload,
+                            max_payload,
+                            datagram.dont_fragment,
+                        )
+                        .await;
                     }
                 },
                 |several, source, payload| {

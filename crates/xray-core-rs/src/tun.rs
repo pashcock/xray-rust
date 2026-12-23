@@ -56,7 +56,8 @@ use crate::outbound::{
 use crate::policy::{await_with_optional_timeout, tcp_outbound_policy};
 use crate::policy::{effective_policy_for_level, EffectivePolicy};
 use crate::udp_ingress::{
-    joined_datagram_len, sniff_udp_flow, Ingress, QueuedBytes, QueuedDatagram, UdpIngress,
+    joined_datagram_len, sniff_udp_flow, InboundDatagram, Ingress, QueuedBytes, QueuedDatagram,
+    UdpIngress,
 };
 use crate::{
     OutboundRouter, RuntimeLogger, TunAdmissionPolicy, TunRuntimeOptions, TunRuntimeProfile,
@@ -1773,12 +1774,18 @@ async fn process_tun_packet(
     }
     // The host policy above explicitly denies fragments. No partial datagram
     // may reach local DNS, sniffing, routing or smoltcp's ICMP responder.
-    let packet = match flow_budget_state
+    let (packet, reassembled) = match flow_budget_state
         .udp_fragments
         .process(&packet, TokioInstant::now())
     {
-        Reassembly::Pass => packet,
-        Reassembly::Complete(packet) => packet,
+        Reassembly::Pass => (packet, false),
+        Reassembly::Complete(whole) => {
+            // An IPv6 atomic fragment is a whole packet, not permission
+            // to split a datagram. The reassembler validated this header.
+            let fragmented =
+                packet[0] >> 4 == 4 || u16::from_be_bytes([packet[42], packet[43]]) & 0xfff9 != 0;
+            (whole, fragmented)
+        }
         Reassembly::Pending | Reassembly::Dropped => {
             return TunPacketOutcome::Continue {
                 tcp_stack_dirty: false,
@@ -1795,7 +1802,7 @@ async fn process_tun_packet(
             }
         };
     }
-    if let Some(udp_packet) = parse_udp_packet(&packet) {
+    if let Some(udp_packet) = parse_udp_packet(&packet, reassembled) {
         if let Some(state) = udp_admission.as_mut() {
             if !state.allow(
                 &udp_packet,
@@ -2567,12 +2574,20 @@ fn endpoint_socket_addr(endpoint: IpEndpoint) -> SocketAddr {
 
 #[derive(Debug)]
 struct UdpTunPacket {
+    dont_fragment: bool,
     client: IpEndpoint,
     target: IpEndpoint,
     payload: Bytes,
 }
 
 impl UdpTunPacket {
+    fn detached_datagram(&self) -> InboundDatagram {
+        InboundDatagram {
+            payload: Bytes::copy_from_slice(&self.payload),
+            dont_fragment: self.dont_fragment,
+        }
+    }
+
     /// The packet with a payload of its own. A packet read from a TUN
     /// descriptor shares one read buffer with the packets around it (64 KiB
     /// on Darwin and Linux), and a payload kept past the packet's turn would
@@ -2580,6 +2595,7 @@ impl UdpTunPacket {
     fn detached(&self) -> Self {
         Self {
             payload: Bytes::copy_from_slice(&self.payload),
+            dont_fragment: self.dont_fragment,
             client: self.client,
             target: self.target,
         }
@@ -2735,7 +2751,7 @@ fn join_udp_flow(
         }
     };
     forward(first_payload);
-    from_stack.drain_ready(&mut forward);
+    from_stack.drain_ready(|d| forward(d.payload));
     drop(from_stack);
     // The task ends once it hears; its permit goes back to the pool, and
     // its handle goes without aborting it.
@@ -5834,7 +5850,15 @@ fn handle_udp_packet(
         UdpFlowAdmission::Drop => return,
     }
 
-    forward_udp_payload(flows, key, packet.payload, flow_budget_state);
+    forward_udp_payload(
+        flows,
+        key,
+        InboundDatagram {
+            payload: packet.payload,
+            dont_fragment: packet.dont_fragment,
+        },
+        flow_budget_state,
+    );
 }
 
 /// Puts an admitted flow into the table and starts its bridge on the queue
@@ -5896,9 +5920,13 @@ where
 fn forward_udp_payload(
     flows: &mut HashMap<UdpFlowKey, UdpFlow>,
     key: UdpFlowKey,
-    payload: Bytes,
+    packet: impl Into<InboundDatagram>,
     flow_budget_state: &mut FlowBudgetState,
 ) {
+    let InboundDatagram {
+        payload,
+        dont_fragment,
+    } = packet.into();
     let Some(flow) = flows.get(&key) else {
         return;
     };
@@ -5922,7 +5950,13 @@ fn forward_udp_payload(
             &payload,
             Arc::clone(&flow.queued),
         ),
-        None => QueuedDatagram::new(Bytes::copy_from_slice(&payload), Arc::clone(&flow.queued)),
+        None => QueuedDatagram::new(
+            InboundDatagram {
+                payload: Bytes::copy_from_slice(&payload),
+                dont_fragment,
+            },
+            Arc::clone(&flow.queued),
+        ),
     };
     match flow.to_remote.try_send(datagram) {
         Ok(()) => {}
@@ -5989,8 +6023,7 @@ async fn bridge_udp_flow(
     mut shutdown: watch::Receiver<bool>,
     udp_timing_start: Option<StdInstant>,
 ) {
-    let Some(first_payload) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await
-    else {
+    let Some(first) = read_first_tun_udp_payload(&mut from_stack, &mut shutdown).await else {
         return;
     };
     let (node, target, sniffed_target, from_stack) = match route {
@@ -6008,7 +6041,7 @@ async fn bridge_udp_flow(
                 &context,
                 &restored.target,
                 restored.provenance,
-                &first_payload,
+                &first.payload,
                 from_stack,
                 &mut shutdown,
                 policy.sniffed_routing.protocol,
@@ -6107,7 +6140,7 @@ async fn bridge_udp_flow(
                     "blackhole",
                 );
             }
-            drop(first_payload);
+            drop(first);
             drop(rejection);
             blackhole::absorb_blackholed_udp_flow(
                 key, generation, blackhole, &context, from_stack, shutdown, connection,
@@ -6191,7 +6224,7 @@ async fn bridge_udp_flow(
                 from_stack,
                 shutdown,
                 udp_timing_start,
-                first_payload,
+                first.payload,
                 connection,
                 connection_close,
             )
@@ -6208,7 +6241,7 @@ async fn bridge_udp_flow(
                 from_stack,
                 shutdown,
                 udp_timing_start,
-                first_payload,
+                first.payload,
                 connection,
                 connection_close,
             )
@@ -6226,7 +6259,7 @@ async fn bridge_udp_flow(
                 context,
                 from_stack,
                 shutdown,
-                first_payload,
+                first,
                 connection,
                 connection_close,
             )
@@ -6238,16 +6271,16 @@ async fn bridge_udp_flow(
 async fn read_first_tun_udp_payload(
     from_stack: &mut UdpIngress,
     shutdown: &mut watch::Receiver<bool>,
-) -> Option<Bytes> {
+) -> Option<InboundDatagram> {
     tokio::select! {
         changed = shutdown.changed() => {
             if changed.is_err() || *shutdown.borrow() {
                 None
             } else {
-                from_stack.recv().await
+                from_stack.recv_datagram().await
             }
         }
-        payload = from_stack.recv() => payload,
+        payload = from_stack.recv_datagram() => payload,
     }
 }
 
@@ -6656,7 +6689,7 @@ async fn bridge_udp_freedom_flow_loop<T>(
                 };
                 // A joined destination is dialed at the app's own address.
                 let (payload, joined) = match item {
-                    Ingress::Own(payload) => (payload, None),
+                    Ingress::Own(d) => (d.payload, None),
                     Ingress::To(original, joined_generation, payload) => {
                         several = true;
                         (payload, Some((original, joined_generation)))
@@ -6901,6 +6934,7 @@ async fn reject_oversize_udp_datagram(
     key: UdpFlowKey,
     payload: &[u8],
     max_payload: usize,
+    dont_fragment: bool,
 ) {
     context.tun.record_udp_oversize_datagram();
     crate::outbound::datagram::log_oversize_udp_datagram(
@@ -6914,6 +6948,7 @@ async fn reject_oversize_udp_datagram(
         key.target.into_endpoint(),
         payload,
         max_payload,
+        dont_fragment,
     ) {
         let _ = context.tun.push_outbound(reply).await;
     }
@@ -6950,7 +6985,8 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
     // An oversize first datagram is dropped like any later one; the stream
     // then opens with the next datagram that fits.
     let frame = if first_payload_len > VLESS_UDP_MAX_PAYLOAD {
-        reject_oversize_udp_datagram(&context, key, &first_payload, VLESS_UDP_MAX_PAYLOAD).await;
+        reject_oversize_udp_datagram(&context, key, &first_payload, VLESS_UDP_MAX_PAYLOAD, false)
+            .await;
         None
     } else {
         let frame = match framing {
@@ -7029,7 +7065,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                     break;
                 };
                 let (payload, joined) = match item {
-                    Ingress::Own(payload) => (payload, None),
+                    Ingress::Own(d) => (d.payload, None),
                     // Only XUDP names a datagram's address; a joined
                     // destination is dialed at the app's own address.
                     Ingress::To(original, _, payload) if framing == VlessUdpFraming::Xudp => {
@@ -7052,7 +7088,7 @@ async fn bridge_udp_vless_flow_loop<R, W, T>(
                 let payload_len = payload.len();
                 if payload_len > VLESS_UDP_MAX_PAYLOAD {
                     let key = joined_flow_key(key, joined);
-                    reject_oversize_udp_datagram(&context, key, &payload, VLESS_UDP_MAX_PAYLOAD)
+                    reject_oversize_udp_datagram(&context, key, &payload, VLESS_UDP_MAX_PAYLOAD, false)
                         .await;
                     continue;
                 }
@@ -7327,10 +7363,10 @@ fn ipv4_udp_payload_for_destination(packet: &Bytes, destination_port: u16) -> Op
     (parsed.target.port == destination_port).then_some(parsed.payload)
 }
 
-fn parse_udp_packet(packet: &Bytes) -> Option<UdpTunPacket> {
+fn parse_udp_packet(packet: &Bytes, reassembled: bool) -> Option<UdpTunPacket> {
     match packet.first()? >> 4 {
         4 => parse_ipv4_udp_packet(packet),
-        6 => parse_ipv6_udp_packet(packet),
+        6 => parse_ipv6_udp_packet(packet, reassembled),
         _ => None,
     }
 }
@@ -7379,10 +7415,11 @@ fn parse_ipv4_udp_packet(packet: &Bytes) -> Option<UdpTunPacket> {
             u16::from_be_bytes([udp[2], udp[3]]),
         ),
         payload: packet.slice(header_len + 8..header_len + udp_len),
+        dont_fragment: fragment & 0x4000 != 0,
     })
 }
 
-fn parse_ipv6_udp_packet(packet: &Bytes) -> Option<UdpTunPacket> {
+fn parse_ipv6_udp_packet(packet: &Bytes, reassembled: bool) -> Option<UdpTunPacket> {
     let bytes = packet.as_ref();
     if bytes.len() < 48 || bytes[6] != UDP_PROTOCOL {
         return None;
@@ -7414,6 +7451,7 @@ fn parse_ipv6_udp_packet(packet: &Bytes) -> Option<UdpTunPacket> {
             u16::from_be_bytes([udp[2], udp[3]]),
         ),
         payload: packet.slice(48..40 + udp_len),
+        dont_fragment: !reassembled,
     })
 }
 
@@ -7578,10 +7616,23 @@ fn icmp_packet_too_big_reply(
     target: IpEndpoint,
     payload: &[u8],
     max_payload: usize,
+    dont_fragment: bool,
 ) -> Option<Bytes> {
     let original = build_udp_packet(client, target, payload)?;
     match client.addr {
         IpAddress::Ipv4(_) => {
+            // The synthesized IPv4 header in the ICMP quote must retain
+            // the sender's DF bit and its checksum must cover that bit.
+            let original = if dont_fragment {
+                let mut packet = bytes::BytesMut::from(original);
+                packet[6] |= 0x40;
+                packet[10..12].fill(0);
+                let checksum = internet_checksum(&packet[..20]);
+                packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+                packet.freeze()
+            } else {
+                original
+            };
             let mtu = u32::try_from(max_payload.checked_add(IPV4_UDP_HEADERS_LEN)?)
                 .ok()?
                 .min(u32::from(u16::MAX));
@@ -12819,7 +12870,7 @@ mod tests {
             &build_dns_a_query(0x1203, "www.example.com"),
         )
         .unwrap();
-        let parsed = parse_udp_packet(&request).unwrap();
+        let parsed = parse_udp_packet(&request, false).unwrap();
         let response = mapper.fake_dns_response(&parsed.payload, false).unwrap();
         let reply = build_udp_packet(parsed.target, parsed.client, &response).unwrap();
 
@@ -12843,9 +12894,16 @@ mod tests {
         .unwrap();
         let payload_ptr = packet[28..].as_ptr();
 
-        let parsed = parse_udp_packet(&packet).unwrap();
+        let parsed = parse_udp_packet(&packet, false).unwrap();
 
         assert_eq!(parsed.payload.as_ptr(), payload_ptr);
+        assert!(!parsed.dont_fragment);
+        let mut df = packet.to_vec();
+        df[6] |= 0x40;
+        df[10..12].fill(0);
+        let checksum = internet_checksum(&df[..20]);
+        df[10..12].copy_from_slice(&checksum.to_be_bytes());
+        assert!(parse_udp_packet(&df.into(), false).unwrap().dont_fragment);
     }
 
     #[test]
@@ -12860,9 +12918,11 @@ mod tests {
         .unwrap();
         let payload_ptr = packet[48..].as_ptr();
 
-        let parsed = parse_udp_packet(&packet).unwrap();
+        let parsed = parse_udp_packet(&packet, false).unwrap();
 
         assert_eq!(parsed.payload.as_ptr(), payload_ptr);
+        assert!(parsed.dont_fragment);
+        assert!(!parse_udp_packet(&packet, true).unwrap().dont_fragment);
     }
 
     #[test]
@@ -13119,7 +13179,7 @@ mod tests {
         use smoltcp::wire::{Icmpv4Packet, Ipv4Packet};
         let client = IpEndpoint::new(IpAddress::v4(198, 18, 0, 2), 50_000);
         let target = IpEndpoint::new(IpAddress::v4(203, 0, 113, 9), 443);
-        let reply = icmp_packet_too_big_reply(client, target, &[7; 1393], 1392).unwrap();
+        let reply = icmp_packet_too_big_reply(client, target, &[7; 1393], 1392, true).unwrap();
 
         let ip = Ipv4Packet::new_checked(&reply[..]).unwrap();
         assert!(ip.verify_checksum());
@@ -13130,6 +13190,8 @@ mod tests {
         assert_eq!((icmp.msg_type(), icmp.msg_code()), (3.into(), 4));
         assert_eq!(&ip.payload()[6..8], &1420u16.to_be_bytes());
         assert_eq!(icmp.data().len(), 28);
+        assert_eq!(icmp.data()[6] & 0x40, 0x40);
+        assert_eq!(internet_checksum(&icmp.data()[..20]), 0);
         assert_quotes_udp_datagram(icmp.data(), client, target);
     }
 
@@ -13138,7 +13200,7 @@ mod tests {
         use smoltcp::wire::{Icmpv6Packet, Ipv6Packet};
         let client = IpEndpoint::new(IpAddress::v6(0xfd00, 0, 0, 0, 0, 0, 0, 2), 50_000);
         let target = IpEndpoint::new(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9), 443);
-        let reply = icmp_packet_too_big_reply(client, target, &[7; 8192], 8152).unwrap();
+        let reply = icmp_packet_too_big_reply(client, target, &[7; 8192], 8152, true).unwrap();
 
         let ip = Ipv6Packet::new_checked(&reply[..]).unwrap();
         let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
@@ -13149,14 +13211,14 @@ mod tests {
         assert_eq!(reply.len(), 1280);
         assert_quotes_udp_datagram(icmp.payload(), client, target);
 
-        assert!(icmp_packet_too_big_reply(client, target, &[7; 1300], 1231).is_none());
-        assert!(icmp_packet_too_big_reply(client, target, &[7; 1300], 1232).is_some());
+        assert!(icmp_packet_too_big_reply(client, target, &[7; 1300], 1231, true).is_none());
+        assert!(icmp_packet_too_big_reply(client, target, &[7; 1300], 1232, true).is_some());
     }
 
     #[test]
     fn icmp_reply_is_skipped_for_a_mixed_family_flow() {
         let client = IpEndpoint::new(IpAddress::v4(198, 18, 0, 2), 50_000);
         let target = IpEndpoint::new(IpAddress::v6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9), 443);
-        assert!(icmp_packet_too_big_reply(client, target, &[7; 1400], 1392).is_none());
+        assert!(icmp_packet_too_big_reply(client, target, &[7; 1400], 1392, true).is_none());
     }
 }

@@ -278,12 +278,14 @@ mod tests {
             stop.clone(),
             wake,
             limits,
+            mtu,
         );
         let server = flows.open_udp(from.into()).await.unwrap();
         let overhead = if local.is_ipv4() { 28 } else { 48 };
         let single = usize::from(mtu) - overhead;
         let maximum = if local.is_ipv4() { 65_507 } else { 65_527 };
         assert_eq!(client.max_payload(), maximum);
+        assert_eq!(client.unfragmented_payload_limit(), single);
         assert!(matches!(
             client.send(&vec![0; maximum + 1]).await,
             Err(Error::PacketTooLarge)

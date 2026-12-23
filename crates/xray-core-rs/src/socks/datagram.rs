@@ -40,16 +40,16 @@ pub(super) async fn bridge(
             &session,
             &target,
             from_client,
-            first_payload,
+            first_payload.into(),
             &traffic,
             SOCKS_UDP_FLOW_IDLE_TIMEOUT,
             None,
             false,
-            |_, payload: bytes::Bytes, max_payload| {
+            |_, packet, max_payload| {
                 crate::outbound::datagram::log_oversize_udp_datagram(
                     &context.runtime_logger,
                     "socks",
-                    payload.len(),
+                    packet.payload.len(),
                     max_payload,
                 );
                 std::future::ready(())

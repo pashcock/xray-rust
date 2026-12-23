@@ -138,7 +138,7 @@ struct Pending {
 pub(super) struct Completion {
     key: UdpFlowKey,
     original: Bytes,
-    first: Bytes,
+    first: InboundDatagram,
     rest: UdpIngress,
     choice: Option<Choice>,
 }
@@ -212,7 +212,7 @@ pub(super) async fn process(
             || pending
                 .tx
                 .try_send(QueuedDatagram::new(
-                    Bytes::copy_from_slice(&packet.payload),
+                    packet.detached_datagram(),
                     Arc::clone(&pending.queued),
                 ))
                 .is_err()
@@ -254,7 +254,7 @@ pub(super) async fn process(
             } else {
                 let (tx, rx) = mpsc::channel::<QueuedDatagram>(UDP_BRIDGE_CHANNEL_DEPTH);
                 let queued = budget.udp_queued_bytes_for_new_flow();
-                let first = Bytes::copy_from_slice(&packet.payload);
+                let first = packet.detached_datagram();
                 let original = if key.target.port == 443 {
                     Bytes::copy_from_slice(&original)
                 } else {
@@ -267,7 +267,7 @@ pub(super) async fn process(
                         &context,
                         &restored.target,
                         restored.provenance,
-                        &first,
+                        &first.payload,
                         rx.into(),
                         &mut shutdown,
                         policy.sniffed_routing.protocol,
@@ -355,8 +355,13 @@ pub(super) async fn complete(
     let mut packets = VecDeque::from([first]);
     rest.drain_ready(|payload| packets.push_back(payload));
     let mut route = choice.map_or(Route::Failed, Route::Selected);
-    while let Some(payload) = packets.pop_front() {
+    while let Some(InboundDatagram {
+        payload,
+        dont_fragment,
+    }) = packets.pop_front()
+    {
         let packet = UdpTunPacket {
+            dont_fragment,
             client: key.client.into_endpoint(),
             target: key.target.into_endpoint(),
             payload,

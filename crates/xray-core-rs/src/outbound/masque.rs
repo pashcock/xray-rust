@@ -1092,6 +1092,9 @@ impl MasqueUdpSession {
     pub(crate) fn max_payload(&self) -> usize {
         self.session.max_payload()
     }
+    pub(crate) fn unfragmented_payload_limit(&self) -> usize {
+        self.session.unfragmented_payload_limit()
+    }
     pub(crate) async fn send(
         &self,
         payload: &[u8],

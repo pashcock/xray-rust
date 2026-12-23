@@ -160,9 +160,12 @@ the flow ([TUN MTU](ffi.md#tun-mtu)).
 
 The TUN and each inner WireGuard or MASQUE stack have separate UDP reassembly
 tables. Each holds up to 64 sets, 128 fragments per set and 512 KiB of fragment
-data in total. The first fragment seen starts a 60-second deadline. Exact
-duplicates add no storage. Overlaps and conflicting lengths discard the set
-and reserve its key until expiry. An IPv6 atomic fragment is independent.
+data in total. The first fragment seen starts a 60-second deadline. When
+space runs out, the collector evicts the incomplete set that has waited
+longest for a new fragment. Exact duplicates use no extra storage and
+do not refresh that order. Overlaps and conflicting lengths discard the
+set and reserve its key until expiry, even under pressure. An IPv6 atomic
+fragment is independent.
 Only a complete UDP message with valid lengths and checksum reaches a flow.
 The TUN admission policy continues to reject fragmented input when enabled.
 

@@ -1,5 +1,6 @@
 //! Shared bounded datagram relay for connection-oriented UDP outbounds.
 use super::*;
+use crate::udp_ingress::InboundDatagram;
 use xray_transport::hysteria::{HysteriaError, HysteriaUdpSession};
 use xray_wireguard::UdpSendOutcome;
 
@@ -332,7 +333,7 @@ pub(crate) async fn relay_udp<O, OFut, F, Fut>(
     session: &Session,
     target: &Target,
     mut input: crate::udp_ingress::UdpIngress,
-    first: bytes::Bytes,
+    first: InboundDatagram,
     traffic: &crate::connection::ConnectionTraffic,
     idle: Duration,
     tun: Option<&xray_tun::TunEndpoint>,
@@ -341,26 +342,35 @@ pub(crate) async fn relay_udp<O, OFut, F, Fut>(
     mut deliver: F,
 ) -> Result<(), CoreError>
 where
-    O: FnMut(Option<std::net::SocketAddr>, bytes::Bytes, usize) -> OFut,
+    O: FnMut(Option<std::net::SocketAddr>, InboundDatagram, usize) -> OFut,
     OFut: Future<Output = ()>,
     F: FnMut(bool, Target, bytes::Bytes) -> Fut,
     Fut: Future<Output = io::Result<()>>,
 {
     use crate::udp_ingress::Ingress;
     let max_payload = session.max_payload(target);
+    // Only the two inner IP stacks can split a message below their
+    // normal UDP limit. They each serve a single, already resolved peer.
+    let unfragmented = match session {
+        Session::Wireguard { session, .. } => session.unfragmented_payload_limit(),
+        Session::Masque { session, .. } => session.unfragmented_payload_limit(),
+        _ => max_payload,
+    };
     let send = async |to: &Target,
                       joined: Option<std::net::SocketAddr>,
-                      payload: &bytes::Bytes,
+                      datagram: InboundDatagram,
                       oversize: &mut O|
            -> Result<(), CoreError> {
         let max_payload = match joined {
-            None => max_payload,
             Some(_) => session.max_payload(to),
+            None if datagram.dont_fragment => unfragmented,
+            None => max_payload,
         };
-        if payload.len() > max_payload {
-            oversize(joined, payload.clone(), max_payload).await;
+        if datagram.payload.len() > max_payload {
+            oversize(joined, datagram, max_payload).await;
             return Ok(());
         }
+        let payload = &datagram.payload;
         let outcome = session.send(to, payload).await;
         match &outcome {
             Ok(UdpSendOutcome::Accepted) => {
@@ -384,8 +394,8 @@ where
     let drop_empty_before_join =
         shared_leg && matches!(session, Session::Vmess(vmess::UdpSession::Xudp(_)));
     let mut several = false;
-    if !(drop_empty_before_join && first.is_empty()) {
-        send(target, None, &first, &mut oversize).await?;
+    if !(drop_empty_before_join && first.payload.is_empty()) {
+        send(target, None, first, &mut oversize).await?;
     }
     let idle_deadline = tokio::time::sleep(idle);
     tokio::pin!(idle_deadline);
@@ -395,12 +405,12 @@ where
             item = input.recv_tagged() => {
                 let Some(item) = item else { break; };
                 match item {
-                    Ingress::Own(payload) | Ingress::To(_, _, payload)
+                    Ingress::Own(InboundDatagram { payload, .. }) | Ingress::To(_, _, payload)
                         if payload.is_empty() && (several || drop_empty_before_join) =>
                     {
                         continue;
                     },
-                    Ingress::Own(payload) => send(target, None, &payload, &mut oversize).await?,
+                    Ingress::Own(datagram) => send(target, None, datagram, &mut oversize).await?,
                     // A joined destination is dialed at the app's own address.
                     Ingress::To(original, _, payload) => {
                         several = true;
@@ -409,7 +419,7 @@ where
                             original.port(),
                             RoutingNetwork::Udp,
                         );
-                        send(&to, Some(original), &payload, &mut oversize).await?;
+                        send(&to, Some(original), payload.into(), &mut oversize).await?;
                     }
                 }
                 idle_deadline.as_mut().reset(tokio::time::Instant::now() + idle);
@@ -474,7 +484,7 @@ mod tests {
             &session,
             target,
             input,
-            first,
+            first.into(),
             &ConnectionTraffic::default(),
             Duration::from_secs(2),
             None,
@@ -532,7 +542,7 @@ mod tests {
                     &session,
                     &target,
                     input,
-                    first,
+                    first.into(),
                     &traffic,
                     Duration::from_secs(2),
                     endpoint,
@@ -546,7 +556,7 @@ mod tests {
 
             relay(
                 Bytes::from_static(b"first"),
-                ingress([Ingress::Own(Bytes::from_static(b"second"))]),
+                ingress([Ingress::Own(Bytes::from_static(b"second").into())]),
                 Some(&tun),
             )
             .await;
@@ -580,10 +590,10 @@ mod tests {
         let joined: SocketAddr = "198.51.100.8:5353".parse().unwrap();
         let (session, peer) = xudp(&owner);
         let input = ingress([
-            Ingress::Own(Bytes::new()),
+            Ingress::Own(Bytes::new().into()),
             Ingress::To(joined, 1, Bytes::new()),
             Ingress::To(joined, 1, Bytes::from_static(b"joined")),
-            Ingress::Own(Bytes::from_static(b"owner")),
+            Ingress::Own(Bytes::from_static(b"owner").into()),
         ]);
         let (result, wire) = relay_and_read(session, peer, &owner, Bytes::new(), input, true).await;
         result.unwrap();
@@ -625,3 +635,6 @@ mod tests {
         assert_eq!(wire, [0, 0]);
     }
 }
+
+#[cfg(test)]
+mod mtu_tests;

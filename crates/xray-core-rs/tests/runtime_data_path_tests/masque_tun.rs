@@ -191,22 +191,75 @@ async fn tun_tcp_and_udp(alpn: &str) {
         );
 
         let client_ip = Ipv4Addr::new(10, 10, 0, 2);
+        let client_port = 49154;
+        let tun = core.tun();
+        assert_eq!(tun.mtu(), 1500);
         // Cross the inner MTU (1280), then both it and the host MTU (1500).
         // The next small datagram must still use the same flow.
         let mut id = 0;
         let mut replies = Reassembler::default();
-        for len in [1200, 1253, 3000, 32] {
+        for (len, dont_fragment) in [
+            (1200, false),
+            (1253, true),
+            (1253, false),
+            (3000, false),
+            (32, false),
+        ] {
+            if dont_fragment {
+                let payload = vec![0xff; len];
+                let mut request = ipv4_udp_packet(client_ip, client_port, ECHO, udp_port, &payload);
+                assert_eq!(request.len(), 1281);
+                request[6] |= 0x40;
+                request[10..12].fill(0);
+                let checksum = internet_checksum(&request[..20]);
+                request[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+                tun.push_inbound(Bytes::copy_from_slice(&request))
+                    .await
+                    .unwrap();
+                let reply = timeout(Duration::from_secs(10), async {
+                    loop {
+                        let packet = tun.poll_outbound().await.unwrap();
+                        assert_ne!(
+                            ipv4_udp_payload(&packet),
+                            Some(payload.as_slice()),
+                            "the IPv4 DF probe reached the UDP echo server"
+                        );
+                        if packet.get(9) == Some(&ICMPV4_PROTOCOL) {
+                            break packet;
+                        }
+                    }
+                })
+                .await
+                .expect("no ICMPv4 fragmentation-needed reply");
+
+                assert!(reply.len() >= 56);
+                assert_eq!(reply[0], 0x45);
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([reply[2], reply[3]])),
+                    reply.len()
+                );
+                assert_eq!(&reply[12..16], &ECHO.octets());
+                assert_eq!(&reply[16..20], &client_ip.octets());
+                assert_eq!(internet_checksum(&reply[..20]), 0);
+                let icmp = &reply[20..];
+                assert_eq!(&icmp[..2], &[3, 4]);
+                assert_eq!(u16::from_be_bytes([icmp[6], icmp[7]]), 1280);
+                assert_eq!(internet_checksum(icmp), 0);
+                assert_eq!(&icmp[8..36], &request[..28]);
+                continue;
+            }
+
             let udp_payload: Vec<_> = (0..len).map(|i| (i % 251) as u8).collect();
             let request = Bytes::from(ipv4_udp_packet(
                 client_ip,
-                49154,
+                client_port,
                 ECHO,
                 udp_port,
                 &udp_payload,
             ));
             let reply = loop {
                 id += 1;
-                let tun = core.tun();
                 for part in fragment(request.clone(), tun.mtu(), id).unwrap() {
                     tun.push_inbound(part).await.unwrap();
                 }
@@ -230,7 +283,7 @@ async fn tun_tcp_and_udp(alpn: &str) {
                     break reply;
                 }
             };
-            assert_ipv4_udp_packet(&reply, ECHO, udp_port, client_ip, 49154, &udp_payload);
+            assert_ipv4_udp_packet(&reply, ECHO, udp_port, client_ip, client_port, &udp_payload);
         }
         core.stop().await.unwrap();
     })

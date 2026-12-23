@@ -430,13 +430,13 @@ mod tests {
                 &session,
                 &target,
                 ingress.into(),
-                Bytes::from(vec![0; max + 1]),
+                Bytes::from(vec![0; max + 1]).into(),
                 &crate::connection::ConnectionTraffic::default(),
                 std::time::Duration::from_secs(1),
                 None,
                 false,
-                |_, payload: Bytes, max_payload| {
-                    rejected.push((payload.len(), max_payload));
+                |_, packet, max_payload| {
+                    rejected.push((packet.payload.len(), max_payload));
                     async {}
                 },
                 |_, _, _| async { Ok(()) },

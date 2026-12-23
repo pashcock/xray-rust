@@ -6950,6 +6950,7 @@ mod tests {
         let outbound = DnsOutbound::new(xray_config::DnsOutboundSettings::default());
         let anchor = IpEndpoint::new(IpAddress::Ipv4(TUN_DNS_ANCHOR), DNS_PORT);
         let packet = UdpTunPacket {
+            dont_fragment: false,
             client: IpEndpoint::new(IpAddress::Ipv4(TUN_CLIENT_IPV4), 40_000),
             target: anchor,
             payload: Bytes::from(dns_a_query(0x7777, "precedence.example")),
@@ -6969,6 +6970,7 @@ mod tests {
     fn udp_outbound_classifies_drop_and_return_before_task_admission() {
         let anchor = IpEndpoint::new(IpAddress::Ipv4(TUN_DNS_ANCHOR), DNS_PORT);
         let packet = UdpTunPacket {
+            dont_fragment: false,
             client: IpEndpoint::new(IpAddress::Ipv4(TUN_CLIENT_IPV4), 40_001),
             target: anchor,
             payload: Bytes::from(dns_a_query(0x7778, "admission.example")),

@@ -191,6 +191,7 @@ mod tests {
 
     fn udp(port: u16) -> UdpTunPacket {
         UdpTunPacket {
+            dont_fragment: false,
             client: IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), port),
             target: IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 9000),
             payload: Bytes::new(),

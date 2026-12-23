@@ -89,7 +89,15 @@ impl Netstack {
         });
         Ok((
             Self(Arc::new(Owner {
-                flows: Flows::new(addresses, Routes::Everywhere, commands, stop, wake, limits),
+                flows: Flows::new(
+                    addresses,
+                    Routes::Everywhere,
+                    commands,
+                    stop,
+                    wake,
+                    limits,
+                    mtu,
+                ),
                 finished: done,
             })),
             NetstackPackets { outgoing, incoming },
