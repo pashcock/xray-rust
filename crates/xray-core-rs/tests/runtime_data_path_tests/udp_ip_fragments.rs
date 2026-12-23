@@ -92,6 +92,11 @@ async fn check_reply(tun: &TunEndpoint, src: SocketAddr, dst: SocketAddr, payloa
 async fn out_of_order_udp_fragments_round_trip_as_one_datagram() {
     for ipv6 in [false, true] {
         let (client, server) = endpoints(ipv6).await;
+        // The independent echo socket must also be able to send 20,000 bytes.
+        #[cfg(target_vendor = "apple")]
+        socket2::SockRef::from(&server)
+            .set_send_buffer_size(64 * 1024)
+            .unwrap();
         let target = server.local_addr().unwrap();
         let mut core = Core::new(runtime_tun_config_with_freedom_outbound()).unwrap();
         core.start().await.unwrap();
