@@ -1,8 +1,11 @@
-# 0.12.0 release preparation
+# 0.12.0 release record
 
-As of 2026-12-16 the core, mobile SDK and KMP library are in development.
-The last published set is 0.11.0. The [release process](release-process.md)
-defines the build, tag and publication order.
+[Candidate `166e1537`](https://github.com/aimalygin/xray-rust/commit/166e1537fc4fe1bd0e7a54f09a10cb5963c751bc)
+passed [all 13 applicable CI jobs](https://github.com/aimalygin/xray-rust/actions/runs/49917526536).
+The [device report](device-results/2026-12-17-v0120-candidate/README.md)
+and [archive record](releases/v0.12.0-device-evidence.json) identify the
+builds tested. The [release process](release-process.md) defines the
+checks, tags and package publication order.
 
 ## Scope
 
@@ -19,7 +22,7 @@ the supported configuration surface.
 
 ### Idle balancers
 
-Include the observatory changes from #383. The original draft conflicted
+This release includes the observatory changes from #383. The original draft conflicted
 with later development. The two code commits from #383 were reapplied
 with their authorship, with the changelog moved to a fragment.
 
@@ -56,7 +59,7 @@ the production code of `72c1f857`, a release ARM64 library and development
 hosts with the [#464](https://github.com/aimalygin/xray-rust/pull/464)
 instrumentation under development. They used Xray-core v26.11.9 on a Wi-Fi
 Mac, VLESS over XHTTP H2 with TLS and no fixed receive window. These numbers
-describe that setup only. Run the matrix again on the exact candidate.
+describe that setup only. See the [candidate runs](device-results/2026-12-17-v0120-candidate/README.md#tun-throughput-and-memory) for the final measurements.
 
 The iPhone 17 Pro Max used the Mobile profile and the Samsung SM-A145F used
 MobilePlus. The table shows the 64-way upload, eight-way download, download
@@ -128,29 +131,99 @@ Multi on the affected connection or establish that the problem is resolved.
 
 ## Candidate and evidence
 
-The owner asked to keep mobile data off on the Samsung. Record both
-`wifi-cellular-wifi` and `xhttp-h3-network-change` as untested for each
-Android backend. Lock and wake remain required on both backends. Test
-network changes on the iPhone.
+The measured tree is `c348a499edbc6058271967f00408971d0c04ebda`.
+[SDK #72](https://github.com/aimalygin/xray-rust-mobile/pull/72)
+pins it at `b86a705aba6da0800f80f400c9ae731d87f90349`.
+The core tag points to that candidate. The report landed separately in
+[#470](https://github.com/aimalygin/xray-rust/pull/470).
 
-- [ ] Close the scope, prepare version 0.12.0, consolidate `changelog.d`,
-  regenerate the configuration contract, merge and record the exact revision
-  and tree. Run full candidate CI and pin the SDK to this revision.
-- [ ] Use the [v012 checker](../scripts/check-v012-release-evidence.py) and
-  [performance gate](v012-release-evidence.md) for the exact candidate.
-  Retain the [0.11 device scenarios](v0110-release.md#evidence-contract)
-  on iPhone and both Android TUN backends, including sniffing, lock/wake,
-  idle restart and network changes. Disclose any permitted Android omissions
-  separately for each backend. Keep the TUN trial results with the raw
-  measurements. Preserve failed attempts and identify the runs counted.
-- [ ] Repeat the multi-connection iOS test for #454 and #461. Record the
-  transport, effective window policy, memory peak and latency during load.
-  Include the slow-reader CPU cost, initial window and mixed-load latency
-  in the limitations. Recompute the comparisons on the candidate.
-- [ ] Refresh the three-engine comparison with sing-box and the README
-  figures. Keep it separate from the five-engine gate.
-- [ ] Validate and publish the evidence, decisions and dated device report.
-  Tag the exact candidate and verify the immutable core release assets.
-- [ ] Pin the annotated core tag in the SDK, prepare and verify its binaries,
-  publish and check SwiftPM and Maven consumers. Pin KMP to the published
-  SDK tag and actual binary digests, then verify and release KMP.
+- The two physical phones supplied 11 iOS and 14 Android scenarios.
+  Both Android backends passed lock/wake and the WireGuard idle restart.
+  The [owner decisions](releases/v0.12.0-owner-decisions.json) keep
+  mobile data off. Both `file-descriptor` and `packet-pump` omit
+  `wifi-cellular-wifi` and `xhttp-h3-network-change`. All four iPhone
+  WAN runs completed, with the third attempt counted for WireGuard.
+- All nine synthetic REALITY batches completed on iPhone. One latency
+  probe failed. Two other TLS runs ended early and are retained.
+  The before/after experiment used the parent of #461. It does not
+  establish the behavior of Ookla Multi on the affected connection or
+  compare the phone directly with 0.11.0. Keep the current TUN defaults.
+- The [five-engine gate](v012-release-evidence.md) passed 48 rows and
+  recorded 95. Three earlier campaigns exceeded the 3% SOCKS upload
+  noise cap. Campaign four measured 1.28%. XHTTP H1 downloads used
+  15.46% more instructions per GiB than Xray-core by the paired ratio.
+- The [separate three-engine group](benchmarks/results/2026-12-17-v26.11.9-three-engine/README.md)
+  updates the ten headline workloads and README figures.
+
+See the [changelog](../CHANGELOG.md) for the effects of small reads,
+the initial HTTP/2 receive window and mixed-load latency.
+
+## Publication
+
+### Core
+
+The annotated tag `v0.12.0` (object `1c5b5f93110bdbaa9fba2994635689ad3b6ef3cd`)
+points to `166e1537fc4fe1bd0e7a54f09a10cb5963c751bc`. The
+[evidence workflow](https://github.com/aimalygin/xray-rust/actions/runs/50081876416)
+verified the archive with SHA-256
+`ebf7bb9990d820666eac4825f7afe614f0a9d2927ed621ce3b298dea05d76205`.
+[Tag CI](https://github.com/aimalygin/xray-rust/actions/runs/50094686563)
+passed all four checks. The [immutable release](https://github.com/aimalygin/xray-rust/releases/tag/v0.12.0)
+went live on 2026-12-17 at 16:01 UTC. All seven files were downloaded and
+checked before publication.
+
+Each fork passed a dry run. The SHA-256 values below identify the published
+crate archives.
+
+| Crate | SHA-256 |
+| --- | --- |
+| [xray-h2 0.4.2001](https://crates.io/crates/xray-h2/0.4.2001) | `2cc357aa3dcb38c286612da36b7e603bedf0d2137d72ad176ea97919c233abbe` |
+| [xray-gotatun 0.9.101](https://crates.io/crates/xray-gotatun/0.9.101) | `553151982b43c77a51ca6a104d39d896e5321e1a33dc016c13d076cc114d589f` |
+| [xray-smoltcp 0.14.3](https://crates.io/crates/xray-smoltcp/0.14.3) | `1397921170c221b37e7a4b170856c46b3f71871a80ef994267aed9b30859716e` |
+
+### Mobile SDK
+
+[SDK #73](https://github.com/aimalygin/xray-rust-mobile/pull/73) switched the
+measured core pin to its annotated tag. [Prepare release](https://github.com/aimalygin/xray-rust-mobile/actions/runs/50119637100)
+built the Apple archive from `a5a66e6e192b409974e676f36a8beebb88931a67`.
+[SDK #74](https://github.com/aimalygin/xray-rust-mobile/pull/74) changed only
+`Package.swift` and `release/artifacts.env`. The annotated tag `v0.12.0`
+(object `5c904a149cef0358107cd56d17d3a2fcc6ddbef4`) points to
+`be69443df7df172488b3d7b5398600cf7d97e2fa`.
+
+All ten jobs in [the release workflow](https://github.com/aimalygin/xray-rust-mobile/actions/runs/50141588364)
+passed. The [GitHub release](https://github.com/aimalygin/xray-rust-mobile/releases/tag/v0.12.0)
+went live on 2026-12-17 at 20:33 UTC. The workflow also published to GitHub
+Packages and [Maven Central](https://central.sonatype.com/artifact/io.github.aimalygin/xray-rust-mobile/0.12.0).
+All five files downloaded from Central matched the Maven bundle.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| XrayRust.xcframework.zip | `6204a359fe5be3e602e350acf8aa35c12f43e089dbadcec7edb2678f0abaa8df` |
+| xray-rust-mobile-0.12.0.aar | `cfa4204951dc9c132a9a36acd657340fba95b07e7eacc84f5980b6727e9d11e5` |
+
+Two clean applications verified the published packages.
+
+- SwiftPM resolved exactly 0.12.0 at the tagged commit. A release build on
+  macOS loaded the XCFramework, reported ABI 1.19 and referenced all five
+  new TUN counters.
+- With a fresh cache and strict dependency verification enabled, Gradle
+  resolved `io.github.aimalygin:xray-rust-mobile:0.12.0` from Central. The
+  minified APK passed checks for the VPN service manifest, JNI callback
+  names and both native libraries for all four Android ABIs.
+
+### Kotlin Multiplatform
+
+[KMP #5](https://github.com/aimalygin/xray-rust-kmp/pull/5) pinned SDK 0.12.0,
+the C header and module map, and the AAR and Apple checksums above.
+[CI on the merge](https://github.com/aimalygin/xray-rust-kmp/actions/runs/50155524746)
+tested the library, verified the dependencies, linked both iOS frameworks
+and built both samples. The device campaign covered the native clients.
+The KMP samples have build coverage only.
+
+The [source release](https://github.com/aimalygin/xray-rust-kmp/releases/tag/v0.12.0)
+went live on 2026-12-17 at 21:21 UTC. The annotated tag `v0.12.0` (object
+`0c2a33e3b586b3efc13c43ad74d4deb34d5b7399`) points to
+`bdfb775ec6d9b77fc5fe08e2cf32f1e35276a7b0`. Use the
+[Gradle composite build](https://github.com/aimalygin/xray-rust-kmp/tree/v0.12.0#use-it-in-your-project)
+to consume the library.

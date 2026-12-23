@@ -118,7 +118,7 @@ Mirrors the notable unsupported areas in [project status](docs/status.md#configu
 | Security and flow | TLS and REALITY with uTLS-shaped ClientHellos, `xtls-rprx-vision`, VLESS UDP and XUDP paths, and bounded Mux.Cool/XUDP pooling for VLESS, Trojan, Shadowsocks (2022 and AEAD) and VMess | Only the documented config subset; REALITY rejects the 14 fingerprints that carry no X25519 key share and warns on those without the X25519MLKEM768 share v26.10.21 servers require, while plain TLS accepts all 61 |
 | Routing and DNS | Field rules with domain/IP/network/port matchers, `geosite`/`geoip`, atomic rule/geodata snapshot replacement, Xray `routing.balancers` plus bounded `observatory` URL health checks and `leastLoad`, cycle-free TCP outbound graph edges, Xray-style DNS server selection including routed `tls://` DoT, routed/local HTTP/2 DoH, and provider-local `quic+local://` DoQ, routed multi-address resolution, TTL-aware positive/negative cache with bounded stale-while-revalidate, `dns.hosts`, bounded fake IP, and DNS-outbound Direct/Drop/Return/Hijack policy | Full config and outbound/balancer topology replacement still requires a new core; no UDP/protocol-layer outbound chaining, per-server cache policy, or full Xray DNS/routing parity |
 | Mobile | Swift Package/Xcode sample for iOS, tvOS, and macOS; Android library and `VpnService` adapter | Signing, entitlements, VPN consent, foreground policy, and release packaging remain host-app responsibilities |
-| Management | Development ABI 1.19 plus Swift/Kotlin expose protocol capability discovery, shared profile import, on-demand outbound probes and cancellation of probes in flight alongside routing-policy replacement/snapshots, typed SOCKS TCP/UDP, HTTP TCP, and TUN TCP/UDP connection inventory, addressable close, per-outbound accounting with live bytes of active flows, and equivalent typed TUN diagnostic queues | Policy updates affect new flows only; inventory is live and accounting is process-lifetime cumulative, with live bytes of active flows reported separately; no persistent connection history |
+| Management | Development ABI 1.20 plus Swift/Kotlin expose protocol capability discovery, shared profile import, on-demand outbound probes and cancellation of probes in flight, a one-call network-change report alongside routing-policy replacement/snapshots, typed SOCKS TCP/UDP, HTTP TCP, and TUN TCP/UDP connection inventory, addressable close, per-outbound accounting with live bytes of active flows, and equivalent typed TUN diagnostic queues | Policy updates affect new flows only; inventory is live and accounting is process-lifetime cumulative, with live bytes of active flows reported separately; no persistent connection history |
 
 The [0.8 implementation and acceptance record](docs/v08-implementation-plan.md)
 distinguishes passing host/CI checks from remaining physical-device gates, and
@@ -180,63 +180,49 @@ data paths, and the [C ABI contract](docs/ffi.md) for lifecycle and threading.
 
 ## Benchmarks
 
-Synthetic same-host comparison from the [2026-10-30 three-engine group](docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/README.md):
-xray-rust `123b9d8d` against Xray-core `v26.10.21` and stable sing-box
-`v1.14.4` on an Apple M6 with 32 GB RAM and macOS 27.0. Values are medians of
-five release runs.
+The [2026-12-17 comparison](docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/README.md)
+covers xray-rust `166e1537`, Xray-core `v26.11.9` and sing-box
+`v1.14.4` on an Apple M6 with 32 GB RAM and macOS 27.2.1. Values are
+medians of five runs on localhost. The memory rows show peak RSS.
 
-| Scenario (lower is better unless noted) | xray-rust | Xray-core | sing-box |
+| Scenario (↑ means higher is better) | xray-rust | Xray-core | sing-box |
 | --- | ---: | ---: | ---: |
-| Idle memory, MiB | **4.6** | 27.4 | 30.8 |
-| 1,000 idle SOCKS flows, MiB | **22.7** | 78.6 | omitted |
-| Memory with real geodata, MiB | **9.9** | 33.4 | unsupported |
-| VLESS + REALITY + Vision bulk, Gbps (higher is better) | **22.1** | 19.1 | omitted |
-| VLESS + REALITY + Vision CPU, ms/GiB | **480** | 500 | omitted |
-| UDP round trip, µs | **23** | 41 | 29 |
-| Plain TCP bulk through SOCKS, Gbps (higher is better) | 90.4 | 73.3 | **100.0** |
-| Reconnect burst setup, µs | 1,333 | **987** | 1,313 |
+| Idle RSS, MiB | **5.2** | 27.9 | 30.8 |
+| 1,000 idle SOCKS flows, MiB | **17.4** | 79.1 | 76.0 |
+| RSS with real geodata, MiB | **8.9** | 34.5 | unsupported |
+| VLESS + REALITY + Vision bulk, Gbps ↑ | **17.5** | 16.1 | omitted |
+| VLESS + REALITY + Vision CPU, ms/GiB | **470** | 640 | omitted |
+| UDP round trip, µs | **28** | 40 | 29 |
+| Plain TCP bulk through SOCKS, Gbps ↑ | 71.6 | 57.6 | **78.4** |
+| Reconnect burst setup, µs | 1,203 | **954** | 1,235 |
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/memory-rss-dark.svg">
-  <img alt="Peak resident set size, lower is better. Idle: xray-rust 4.6 MiB, Xray-core 27.4, sing-box 30.8. 100 idle flows: xray-rust 7.0, Xray-core 34.6, sing-box 37.6. 1000 idle flows: xray-rust 22.7, Xray-core 78.6, sing-box omitted." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/memory-rss-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/memory-rss-dark.svg">
+  <img alt="Peak RSS in MiB for 0, 100 and 1,000 idle connections. xray-rust 5.2, 7.3, 17.4. Xray-core 27.9, 35.2, 79.1. sing-box 30.8, 38.3, 76.0." src="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/memory-rss-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/reality-throughput-dark.svg">
-  <img alt="Bulk TCP throughput through a VLESS + REALITY + Vision tunnel, higher is better: xray-rust 22.1 Gbps and Xray-core 19.1; stable sing-box omitted at the recorded client compatibility boundary." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/reality-throughput-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/reality-throughput-dark.svg">
+  <img alt="VLESS REALITY Vision bulk throughput in Gbps. xray-rust 17.5 and Xray-core 16.1." src="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/reality-throughput-light.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/geo-memory-dark.svg">
-  <img alt="Peak memory with real geodata loaded, lower is better: xray-rust 9.9 MiB and Xray-core 33.4 MiB." src="docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/media/geo-memory-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/geo-memory-dark.svg">
+  <img alt="Peak RSS with geodata in MiB. xray-rust 8.9 and Xray-core 34.5." src="docs/benchmarks/results/2026-12-17-v26.11.9-three-engine/media/geo-memory-light.svg">
 </picture>
 
-What these numbers do not show:
+These tests measure local processes. Results on mobile networks and
+through TUN depend on the device, path and application workload.
+The two REALITY series omit sing-box at the documented client compatibility
+boundary. The geodata topology is unsupported in this harness for sing-box.
+Reconnect timing includes more work before the SOCKS reply in xray-rust
+than in Xray-core. See the [methodology](docs/benchmarks.md).
 
-- They are localhost process microbenchmarks, not WAN, packet loss, mobile
-  energy or TUN measurements.
-- Stable sing-box is omitted from REALITY: its client removes the
-  X25519MLKEM768 key share that v26.9.8 and later servers require. Its
-  1,000-flow runs did not complete on this host.
-- Setup is slower than Xray-core's: xray-rust replies to SOCKS `CONNECT`
-  after routing and dialing, Xray-core before them (see the measurement
-  asymmetry note in [benchmark methodology](docs/benchmarks.md)).
-- At `123b9d8d`, 32 parallel XHTTP H3 uploads peaked at 163.3 MiB against
-  49.9 for Xray-core; a later shared send budget brought that to 87.7 MiB
-  ([send-budget report](docs/benchmarks/results/2026-10-30-xhttp-h3-send-budget/README.md)).
-- In the [0.8 protocol comparison](docs/benchmarks/results/2026-09-30-v08-protocols/README.md)
-  (1050 full-client trials) memory is lower throughout, but Shadowsocks 2022
-  and VMess bulk throughput and CPU targets remain unmet; see the
-  [0.8 performance record](docs/v08-performance.md).
-
-Latency, CPU, setup and stream-transport tables are in the
-[dated result group](docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/README.md);
-the method is in [benchmark methodology](docs/benchmarks.md). For 0.7
-regression checks and Hysteria2/WireGuard comparisons, see the
-[0.7 performance record](docs/v07-performance.md). The
-[2026-08-31 RC4 group](docs/benchmarks/results/2026-08-31-v26.7.28/README.md),
-the earlier Xray-core v26.5.9 and the xray-rust DNS charts remain available as
-[historical evidence](docs/benchmarks/results.md).
+The [earlier comparison](docs/benchmarks/results/2026-10-30-v26.10.21-three-engine/README.md)
+includes additional stream transport results. See also the
+[XHTTP H3 send budget](docs/benchmarks/results/2026-10-30-xhttp-h3-send-budget/README.md),
+[0.8 performance record](docs/v08-performance.md) and
+[historical results](docs/benchmarks/results.md).
 
 <details>
 <summary><b>Performance-branch and XHTTP H3 memory reports (2026-10-30/31)</b></summary>
@@ -315,8 +301,8 @@ ID, endpoint, or subscription URL.
 Use [`xray-rust-kmp`](https://github.com/aimalygin/xray-rust-kmp) to import
 proxy links, start and stop the VPN tunnel, and observe its state from shared
 Kotlin code. The Android engine uses the mobile SDK's `VpnService`. On iOS,
-the app controls a Swift Packet Tunnel extension. Build tag `v0.11.0` from
-source as a Gradle composite build. The [KMP setup guide](https://github.com/aimalygin/xray-rust-kmp/tree/v0.11.0#use-it-in-your-project)
+the app controls a Swift Packet Tunnel extension. Build tag `v0.12.0` from
+source as a Gradle composite build. The [KMP setup guide](https://github.com/aimalygin/xray-rust-kmp/tree/v0.12.0#use-it-in-your-project)
 includes the Gradle configuration and iOS Swift package requirements.
 
 ### Android
@@ -329,7 +315,7 @@ release also carries the standalone AAR:
 
 ```kotlin
 dependencies {
-    implementation("io.github.aimalygin:xray-rust-mobile:0.11.0")
+    implementation("io.github.aimalygin:xray-rust-mobile:0.12.0")
 }
 ```
 
@@ -362,7 +348,7 @@ Add the Swift Package:
 dependencies: [
     .package(
         url: "https://github.com/aimalygin/xray-rust-mobile.git",
-        exact: "0.11.0"
+        exact: "0.12.0"
     ),
 ]
 ```

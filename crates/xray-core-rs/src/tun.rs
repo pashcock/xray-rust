@@ -1296,9 +1296,10 @@ pub(crate) async fn serve_tun_endpoint(
     let dns_tcp_flow_permits = Arc::new(Semaphore::new(dns_tcp_flow_limit(
         runtime_policy.flows.tcp.max_active_flows,
     )));
-    let dns_tcp_connection_pool = Arc::new(dns_proxy::DnsTcpConnectionPool::new(
-        tun_runtime_options.profile,
-    ));
+    let dns_tcp_connection_pool = Arc::new(
+        dns_proxy::DnsTcpConnectionPool::new(tun_runtime_options.profile)
+            .following_network_changes(transport_dialer.network_changes()),
+    );
     let tcp_flow_generation = Arc::new(AtomicU64::new(0));
     let udp_task_limit = runtime_policy.flows.udp.max_active_flows;
     let udp_task_permits = Arc::new(Semaphore::new(udp_task_pool_size(udp_task_limit)));
@@ -1617,10 +1618,10 @@ pub(crate) async fn serve_tun_endpoint(
                 &tcp_flows,
                 active_udp_tasks,
             );
+            flow_budget_state.dns_routes.prune(housekeeping_now);
             let deadline = [
                 close_wait_deadline(&tcp_close_waits),
                 pool.next_expiry(),
-                flow_budget_state.dns_routes.prune(housekeeping_now),
                 flow_budget_state.udp_fragments.deadline(),
                 send_buffer_release,
                 udp_idle_sweep,
@@ -6048,6 +6049,20 @@ async fn bridge_udp_flow(
             return;
         }
     };
+    if matches!(selected.outbound, UdpSessionOutbound::Dns(_)) {
+        // Only a relay admitted while every pending DNS route was taken gets
+        // here: a DNS outbound answers queries on its own path, which this
+        // relay's table slot is not part of. Its datagrams are lost; one that
+        // comes once the relay is gone is routed anew.
+        context.tun.record_udp_open_error();
+        crate::debug_log::log_access_rejected(
+            &context.runtime_logger,
+            "tun",
+            &route_target,
+            "no pending DNS route was free",
+        );
+        return;
+    }
     if context.runtime_logger.is_enabled() {
         let selected_outbound =
             selected
