@@ -102,60 +102,77 @@ struct Datagram {
     // Sparse fragments never allocate the space before their offset.
     parts: Vec<(usize, Box<[u8]>)>,
     header: Option<Box<[u8]>>,
-    last: Option<usize>,
+    // Piece::parse bounds every end offset by the 16-bit IP length.
+    last: Option<u16>,
+    progress: u32,
     bytes: usize,
 }
 
 impl Datagram {
-    fn insert(&mut self, p: &Piece<'_>, room: usize) -> Reassembly {
+    // Reject duplicates and conflicting ranges before any other set can
+    // be displaced. An exact duplicate makes no progress.
+    fn position(&self, p: &Piece<'_>) -> Result<usize, Reassembly> {
         let end = p.offset + p.data.len();
         let index = self.parts.partition_point(|(offset, _)| *offset < p.offset);
         if let Some((offset, bytes)) = self.parts.get(index) {
-            let was_final = self.last == Some(*offset + bytes.len());
+            let was_final = self.last.map(usize::from) == Some(*offset + bytes.len());
             if *offset == p.offset && bytes.as_ref() == p.data && p.more != was_final {
-                return Reassembly::Pending;
+                return Err(Reassembly::Pending);
             }
             if *offset < end || !p.more {
-                return Reassembly::Dropped;
+                return Err(Reassembly::Dropped);
             }
         }
         if index > 0 {
             let (offset, data) = &self.parts[index - 1];
             if offset + data.len() > p.offset {
-                return Reassembly::Dropped;
+                return Err(Reassembly::Dropped);
             }
         }
         if self.parts.len() >= MAX_PARTS
-            || p.data.len() > room
-            || self.last.is_some_and(|last| !p.more || end >= last)
+            || self
+                .last
+                .is_some_and(|last| !p.more || end >= usize::from(last))
         {
-            return Reassembly::Dropped;
+            return Err(Reassembly::Dropped);
         }
+        let first = if p.offset == 0 {
+            Some(p.data)
+        } else {
+            self.header.as_ref().map(|_| self.parts[0].1.as_ref())
+        };
+        if let Some(first) = first {
+            let declared = word(first, 4);
+            let final_end = if p.more {
+                self.last.map(usize::from)
+            } else {
+                Some(end)
+            };
+            let furthest = self
+                .parts
+                .last()
+                .map_or(end, |(start, data)| end.max(start + data.len()));
+            if final_end.map_or(furthest >= declared, |last| last != declared)
+                || matches!(p.key, Key::V4(..)) && declared > 65535 - 20
+            {
+                return Err(Reassembly::Dropped);
+            }
+        }
+        Ok(index)
+    }
+
+    fn insert(&mut self, p: &Piece<'_>, index: usize) -> Reassembly {
         if p.offset == 0 {
             self.header = Some(p.header.into());
         }
         if !p.more {
-            self.last = Some(end);
+            self.last = Some((p.offset + p.data.len()) as u16);
         }
         self.parts.insert(index, (p.offset, p.data.into()));
         self.bytes += p.data.len();
-        if self.header.is_some() {
-            let declared = word(&self.parts[0].1, 4);
-            let (start, data) = self.parts.last().unwrap();
-            let furthest = start + data.len();
-            // The first and last fragment each describe the final length.
-            // Every non-final part must end strictly before it.
-            if self
-                .last
-                .map_or(furthest >= declared, |last| last != declared)
-                || matches!(p.key, Key::V4(..)) && declared > 65535 - 20
-            {
-                return Reassembly::Dropped;
-            }
-        }
         // Disjoint, nonempty ranges covering as many bytes as the terminal
         // offset must cover [0, end) with no gaps.
-        if self.last != Some(self.bytes) {
+        if self.last.map(usize::from) != Some(self.bytes) {
             return Reassembly::Pending;
         }
         self.finish()
@@ -208,7 +225,10 @@ struct Entry {
 #[derive(Debug, Default)]
 pub struct Reassembler {
     entries: VecDeque<Entry>,
-    bytes: usize,
+    // The global payload budget is 512 KiB. Share one 64-bit word with
+    // a serial so fragments arriving on the same clock tick stay ordered.
+    bytes: u32,
+    progress: u32,
 }
 
 impl Reassembler {
@@ -219,9 +239,36 @@ impl Reassembler {
     pub fn expire(&mut self, now: Instant) {
         while self.deadline().is_some_and(|until| until <= now) {
             if let Some(data) = self.entries.pop_front().unwrap().datagram {
-                self.bytes -= data.bytes;
+                self.bytes -= data.bytes as u32;
             }
         }
+    }
+
+    // The deque stays in expiry order. Scan only under pressure. The
+    // current set is being updated and poisoned keys must live until expiry.
+    fn make_room(&mut self, current: &mut Option<usize>, added: usize) -> bool {
+        while (current.is_none() && self.entries.len() >= MAX_SETS)
+            || self.bytes as usize + added > MAX_BYTES
+        {
+            let victim = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| {
+                    let data = entry.datagram.as_ref()?;
+                    Some((self.progress.wrapping_sub(data.progress), i))
+                })
+                .max_by_key(|&(age, _)| age);
+            let Some((_, i)) = victim else { return false };
+            let data = self.entries.remove(i).unwrap().datagram.unwrap();
+            self.bytes -= data.bytes as u32;
+            if let Some(index) = current {
+                if i < *index {
+                    *index -= 1;
+                }
+            }
+        }
+        true
     }
 
     /// The caller supplies its monotonic clock and schedules idle expiry at
@@ -234,14 +281,14 @@ impl Reassembler {
         // An IPv6 atomic fragment is independent, even when its ID collides
         // with a fragmented datagram already in flight (RFC 6946).
         if p.offset == 0 && !p.more {
-            return Datagram::default().insert(&p, MAX_BYTES);
+            let mut data = Datagram::default();
+            return match data.position(&p) {
+                Ok(at) => data.insert(&p, at),
+                Err(result) => result,
+            };
         }
         self.expire(now);
-        let room = MAX_BYTES - self.bytes;
-        let index = self.entries.iter().position(|entry| entry.key == p.key);
-        if index.is_none() && (self.entries.len() >= MAX_SETS || p.data.len() > room) {
-            return Reassembly::Dropped;
-        }
+        let mut index = self.entries.iter().position(|entry| entry.key == p.key);
         let mut data = match index {
             Some(i) => match self.entries[i].datagram.take() {
                 Some(data) => data,
@@ -249,8 +296,21 @@ impl Reassembler {
             },
             None => Datagram::default(),
         };
-        self.bytes -= data.bytes;
-        let result = data.insert(&p, room);
+        let previous = data.bytes;
+        let result = match data.position(&p) {
+            Ok(at) => {
+                if !self.make_room(&mut index, p.data.len()) {
+                    // Only a new key can be refused: one set fits by itself.
+                    debug_assert!(index.is_none());
+                    return Reassembly::Dropped;
+                }
+                self.progress = self.progress.wrapping_add(1);
+                data.progress = self.progress;
+                data.insert(&p, at)
+            }
+            Err(result) => result,
+        };
+        self.bytes -= previous as u32;
         if matches!(result, Reassembly::Complete(_)) {
             if let Some(i) = index {
                 self.entries.remove(i);
@@ -258,11 +318,11 @@ impl Reassembler {
         } else {
             let datagram = (result == Reassembly::Pending).then_some(data);
             if let Some(data) = &datagram {
-                self.bytes += data.bytes;
+                self.bytes += data.bytes as u32;
             }
             if let Some(i) = index {
                 self.entries[i].datagram = datagram;
-            } else {
+            } else if self.entries.len() < MAX_SETS {
                 self.entries.push_back(Entry {
                     key: p.key,
                     until: now + LIFETIME,
@@ -289,6 +349,104 @@ mod tests {
     }
 
     #[test]
+    fn new_progress_protects_a_set_but_duplicates_do_not() {
+        let now = Instant::now();
+        let mut rx = Reassembler {
+            progress: u32::MAX - 2,
+            ..Default::default()
+        };
+        let packet = build_udp(
+            "[fd00::1]:1000".parse().unwrap(),
+            "[fd00::2]:2000".parse().unwrap(),
+            &[7; 3000],
+        )
+        .unwrap();
+        let mut active = fragment(packet.clone(), 1328, 0).unwrap();
+        assert_eq!(
+            rx.process(&active.next().unwrap(), now),
+            Reassembly::Pending
+        );
+        for id in 1..MAX_SETS {
+            assert_eq!(
+                rx.process(&first(id as u32, 1280), now),
+                Reassembly::Pending
+            );
+        }
+        let later = now + Duration::from_secs(30);
+        assert_eq!(
+            rx.process(&active.next().unwrap(), later),
+            Reassembly::Pending
+        );
+        assert_eq!(rx.process(&first(1, 1280), later), Reassembly::Pending);
+        assert_eq!(rx.process(&first(90, 1280), later), Reassembly::Pending);
+        assert_eq!(rx.deadline(), Some(now + LIFETIME));
+        assert!(!rx
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.key, Key::V6(_, 1))));
+        assert_eq!(
+            rx.process(&active.next().unwrap(), later),
+            Reassembly::Complete(packet)
+        );
+        rx.expire(now + LIFETIME);
+        assert_eq!(rx.entries.len(), 1);
+        assert_eq!(rx.bytes, 1280);
+    }
+
+    #[test]
+    fn pressure_preserves_poisoned_keys_and_refuses_invalid_new_pieces() {
+        let now = Instant::now();
+        let mut rx = Reassembler::default();
+        for id in 0..MAX_SETS as u32 {
+            assert_eq!(rx.process(&first(id, 1280), now), Reassembly::Pending);
+            let mut conflict = first(id, 1280).to_vec();
+            conflict[56] ^= 1;
+            assert_eq!(rx.process(&conflict, now), Reassembly::Dropped);
+        }
+        assert_eq!(rx.bytes, 0);
+        assert_eq!(rx.process(&first(100, 1280), now), Reassembly::Dropped);
+        assert_eq!(rx.process(&first(0, 1280), now), Reassembly::Dropped);
+        assert_eq!(
+            rx.process(&first(100, 1280), now + LIFETIME),
+            Reassembly::Pending
+        );
+    }
+
+    #[test]
+    fn byte_pressure_makes_room_for_a_continuation_without_evicting_it() {
+        let now = Instant::now();
+        let mut rx = Reassembler::default();
+        let packet = build_udp(
+            "[fd00::1]:1000".parse().unwrap(),
+            "[fd00::2]:2000".parse().unwrap(),
+            &[7; 24000],
+        )
+        .unwrap();
+        let mut active = fragment(packet.clone(), 8240, 80).unwrap();
+        for id in 0..63 {
+            assert_eq!(rx.process(&first(id, 8192), now), Reassembly::Pending);
+        }
+        assert_eq!(
+            rx.process(&active.next().unwrap(), now),
+            Reassembly::Pending
+        );
+        let mut malformed = first(100, 8192).to_vec();
+        malformed[52..54].fill(0);
+        assert_eq!(rx.process(&malformed, now), Reassembly::Dropped);
+        assert_eq!(rx.bytes as usize, MAX_BYTES);
+        assert_eq!(
+            rx.process(&active.next().unwrap(), now),
+            Reassembly::Pending
+        );
+        assert_eq!(rx.bytes as usize, MAX_BYTES);
+        assert_eq!(
+            rx.process(&active.next().unwrap(), now),
+            Reassembly::Complete(packet)
+        );
+        assert_eq!(rx.bytes, 61 * 8192);
+    }
+
+    #[test]
     fn reassembly_bounds_payload_bytes_and_keys_independently() {
         let now = Instant::now();
         for (limit, chunk) in [(MAX_SETS, 1280), (MAX_BYTES / 32768, 32768)] {
@@ -301,14 +459,14 @@ mod tests {
             }
             assert_eq!(rx.process(&first(0, chunk), now), Reassembly::Pending);
             let other = first(limit as u32, chunk);
-            assert_eq!(rx.process(&other, now), Reassembly::Dropped);
-            assert_eq!(rx.bytes, limit * chunk);
+            assert_eq!(rx.process(&other, now), Reassembly::Pending);
+            assert_eq!(rx.bytes as usize, limit * chunk);
             assert_eq!(rx.entries.len(), limit);
             // An overlap at the byte ceiling must still invalidate the set.
-            let mut conflict = first(0, chunk).to_vec();
+            let mut conflict = first(1, chunk).to_vec();
             conflict[56] ^= 1;
             assert_eq!(rx.process(&conflict, now), Reassembly::Dropped);
-            assert_eq!(rx.bytes, (limit - 1) * chunk);
+            assert_eq!(rx.bytes as usize, (limit - 1) * chunk);
             rx.expire(now + LIFETIME);
             assert_eq!(rx.bytes, 0);
             assert!(rx.deadline().is_none());
